@@ -1,3 +1,8 @@
+//! SPARQL query/update handlers over a store the caller has already been
+//! granted (issue #17): a dataset store from `access::read_dataset`, a file
+//! catalog from `access::read_team_files`, or a SHACL store. No handler here
+//! looks a store up by name, so none can skip the access check.
+
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use oxigraph::io::{RdfFormat, RdfSerializer};
@@ -6,22 +11,35 @@ use oxigraph::sparql::results::{QueryResultsFormat, QueryResultsSerializer};
 use oxigraph::store::Store;
 use serde::Deserialize;
 
-use crate::state::AppState;
-use crate::store::{QUERY_TIMEOUT, sparql_query, sparql_query_union_timeout, sparql_update};
+use crate::store::{
+    QUERY_TIMEOUT, sparql_query_timeout, sparql_query_union_timeout, sparql_update,
+};
 
 /// Cap on the number of rows/triples serialized from a single result set (B4
 /// hardening). Beyond this the response is truncated and flagged with the
 /// `x-concon-results-truncated` header.
 const MAX_RESULT_ROWS: usize = 10_000;
 
+/// Which graphs a pattern without a `GRAPH` clause sees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// The union of all named graphs — datasets, whose loader stores schema,
+    /// instances and CQs in separate named graphs.
+    Union,
+    /// The stored default graph only — file catalogs and SHACL stores.
+    Default,
+}
+
 #[derive(Deserialize)]
 pub struct SparqlQueryParams {
     pub query: Option<String>,
 }
 
+/// `GET …?query=`: run a query on `store`. Every query, whatever the store,
+/// gets the same wall-clock limit and row cap.
 pub async fn sparql_query_get(
-    state: &AppState,
-    dataset_name: &str,
+    store: &Store,
+    scope: Scope,
     params: &SparqlQueryParams,
     headers: &HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
@@ -29,53 +47,15 @@ pub async fn sparql_query_get(
         .query
         .as_ref()
         .ok_or((StatusCode::BAD_REQUEST, "Missing 'query' parameter".into()))?;
-    execute_query(state, dataset_name, query, graph_format_from_accept(headers))
+    execute_query(store, scope, query, graph_format_from_accept(headers))
 }
 
-/// Execute a SPARQL query directly on a given store (used for file catalogs).
-pub async fn sparql_query_get_on_store(
-    store: &Store,
-    params: &SparqlQueryParams,
-    headers: &HeaderMap,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let query = params
-        .query
-        .as_ref()
-        .ok_or((StatusCode::BAD_REQUEST, "Missing 'query' parameter".into()))?;
-    execute_query_on_store(store, query, graph_format_from_accept(headers))
-}
-
-/// Execute a SPARQL query (POST) directly on a given store (used for file catalogs).
-pub async fn sparql_query_post_on_store(
-    store: &Store,
-    headers: &HeaderMap,
-    body: &str,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    let sparql = if content_type.starts_with("application/x-www-form-urlencoded") {
-        #[derive(Deserialize)]
-        struct FormParams {
-            query: Option<String>,
-        }
-        let params: FormParams = serde_urlencoded::from_str(body)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-        params
-            .query
-            .ok_or((StatusCode::BAD_REQUEST, "Missing 'query' parameter".into()))?
-    } else {
-        body.to_string()
-    };
-
-    execute_query_on_store(store, &sparql, graph_format_from_accept(headers))
-}
-
+/// `POST`: the query is the raw body, or the `query` (or `update` — YASGUI
+/// sends either) field of a form-encoded body. Query-only: an update string
+/// does not parse as a query and is a 400; the write path is `_update`.
 pub async fn sparql_query_post(
-    state: &AppState,
-    dataset_name: &str,
+    store: &Store,
+    scope: Scope,
     headers: &HeaderMap,
     body: &str,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
@@ -84,9 +64,7 @@ pub async fn sparql_query_post(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
 
-    // Extract the SPARQL text from form-encoded or raw body
     let sparql = if content_type.starts_with("application/x-www-form-urlencoded") {
-        // YASGUI sends as form-encoded: query=... or update=...
         #[derive(Deserialize)]
         struct FormParams {
             query: Option<String>,
@@ -102,44 +80,20 @@ pub async fn sparql_query_post(
         body.to_string()
     };
 
-    // The `_sparql` endpoint is query-only: it does NOT fall back to executing
-    // updates (that path is `_update`, which requires write auth). Queries run
-    // with union-default-graph semantics so a pattern without a `GRAPH` clause
-    // spans the dataset's named graphs (schema/vocab/kg/cq) as a single store.
-    let store = state.store_manager.get_dataset(dataset_name).ok_or((
-        StatusCode::NOT_FOUND,
-        format!("Dataset '{}' not found", dataset_name),
-    ))?;
-
-    let results = sparql_query_union_timeout(&store, &sparql, QUERY_TIMEOUT)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    format_results(results, graph_format_from_accept(headers))
+    execute_query(store, scope, &sparql, graph_format_from_accept(headers))
 }
 
 fn execute_query(
-    state: &AppState,
-    dataset_name: &str,
-    query: &str,
-    graph_format: RdfFormat,
-) -> Result<(HeaderMap, String), (StatusCode, String)> {
-    let store = state.store_manager.get_dataset(dataset_name).ok_or((
-        StatusCode::NOT_FOUND,
-        format!("Dataset '{}' not found", dataset_name),
-    ))?;
-
-    let results = sparql_query_union_timeout(&store, query, QUERY_TIMEOUT)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-
-    format_results(results, graph_format)
-}
-
-fn execute_query_on_store(
     store: &Store,
+    scope: Scope,
     query: &str,
     graph_format: RdfFormat,
 ) -> Result<(HeaderMap, String), (StatusCode, String)> {
-    let results =
-        sparql_query(store, query).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let results = match scope {
+        Scope::Union => sparql_query_union_timeout(store, query, QUERY_TIMEOUT),
+        Scope::Default => sparql_query_timeout(store, query, QUERY_TIMEOUT),
+    }
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     format_results(results, graph_format)
 }
 
@@ -221,43 +175,9 @@ pub(crate) fn format_results(
     Ok((headers, body))
 }
 
+/// `POST _update` (and `_shacl/_update`) on a store the caller has write
+/// access to: the update is the raw body or the `update` form field.
 pub async fn sparql_update_post(
-    state: &AppState,
-    dataset_name: &str,
-    headers: &HeaderMap,
-    body: &str,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let store = state.store_manager.get_dataset(dataset_name).ok_or((
-        StatusCode::NOT_FOUND,
-        format!("Dataset '{}' not found", dataset_name),
-    ))?;
-
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    let update = if content_type.starts_with("application/x-www-form-urlencoded") {
-        #[derive(Deserialize)]
-        struct UpdateParams {
-            update: Option<String>,
-        }
-        let params: UpdateParams = serde_urlencoded::from_str(body)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-        params
-            .update
-            .ok_or((StatusCode::BAD_REQUEST, "Missing 'update' parameter".into()))?
-    } else {
-        body.to_string()
-    };
-
-    sparql_update(&store, &update).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// Execute a SPARQL Update directly on a given store (used for SHACL stores).
-pub async fn sparql_update_post_on_store(
     store: &Store,
     headers: &HeaderMap,
     body: &str,

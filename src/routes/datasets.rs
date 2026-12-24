@@ -1,17 +1,18 @@
 //! Dataset management API (`/_api/datasets`) and entity search.
 //!
-//! Listing respects visibility exactly like the home page: an anonymous
-//! caller sees the Public datasets (`auth::get_public_datasets`); an
-//! authenticated user sees what `auth::get_user_datasets` grants (root admins
-//! everything). Creating and deleting a dataset are privileged: both resolve
-//! the caller to a *user* (session cookie or HTTP Basic — the write-only
-//! ingest token is deliberately not accepted, it carries no identity) and
-//! check the role matrix — a root-team admin may do anything; otherwise the
-//! user must be an admin of the dataset's owning team (the team named by the
-//! qualified name's path, e.g. `materials/foo` is owned by team `materials`;
-//! a bare `foo` lives under `root/`). Names are validated against
-//! `store::is_valid_dataset_name` before they reach the filesystem, an IRI,
-//! or the system store.
+//! Listing and search apply the read rules of `access` (issue #17): the
+//! listing is exactly the datasets the caller may read
+//! (`access::readable_datasets`), and a search runs only on a dataset the
+//! caller was granted (`access::read_dataset`; a refused or unknown dataset
+//! is 404 either way). The caller is a session cookie, HTTP Basic, or
+//! anonymous. Creating and deleting a dataset are privileged: both resolve
+//! the caller to a *user* (the write-only ingest token is deliberately not
+//! accepted, it carries no identity) and check the role matrix — a root-team
+//! admin may do anything; otherwise the user must be an admin of the
+//! dataset's owning team (the team named by the qualified name's path, e.g.
+//! `materials/foo` is owned by team `materials`; a bare `foo` lives under
+//! `root/`). Names are validated against `store::is_valid_dataset_name`
+//! before they reach the filesystem, an IRI, or the system store.
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -20,7 +21,7 @@ use axum::{Json, Router, routing::get};
 use serde::{Deserialize, Serialize};
 use tower_cookies::Cookies;
 
-use super::ingest;
+use crate::access::{self, Principal};
 use crate::auth;
 use crate::shacl;
 use crate::state::AppState;
@@ -51,16 +52,28 @@ async fn list_datasets(
     State(state): State<AppState>,
     headers: HeaderMap,
     cookies: Cookies,
-) -> Json<DatasetList> {
-    let system = &state.store_manager.system;
-    let infos = match ingest::authenticate_user(&state, &headers, &cookies) {
-        Some(user_iri) => auth::get_user_datasets(system, &user_iri),
-        None => auth::get_public_datasets(system),
+) -> Response {
+    let principal = match Principal::from_request(&state, &headers, &cookies) {
+        Ok(p) => p,
+        Err(r) => return r,
     };
-    let mut datasets: Vec<String> = infos.into_iter().map(|d| d.name).collect();
-    datasets.sort();
-    datasets.dedup();
-    Json(DatasetList { datasets })
+    let datasets = access::readable_datasets(&state, &principal);
+    Json(DatasetList { datasets }).into_response()
+}
+
+/// The user making a privileged (create/delete) request: a session cookie or
+/// HTTP Basic. The ingest token and anonymous callers get the 401.
+#[allow(clippy::result_large_err)] // the `Err` is the ready 401
+fn require_user(
+    state: &AppState,
+    headers: &HeaderMap,
+    cookies: &Cookies,
+) -> Result<String, Response> {
+    let principal = Principal::from_request(state, headers, cookies)?;
+    principal
+        .user_iri()
+        .map(str::to_string)
+        .ok_or_else(access::unauthorized)
 }
 
 /// Qualify a dataset name the way the web form does: a bare `foo` becomes
@@ -91,8 +104,9 @@ async fn create_dataset(
     // Identity first: an anonymous caller learns nothing about names/teams.
     // The ingest token is deliberately not accepted here — creating a dataset
     // needs a user whose team-admin rights can be checked.
-    let Some(user_iri) = ingest::authenticate_user(&state, &headers, &cookies) else {
-        return ingest::unauthorized_response();
+    let user_iri = match require_user(&state, &headers, &cookies) {
+        Ok(u) => u,
+        Err(r) => return r,
     };
 
     let name = qualify_dataset_name(payload.name.trim());
@@ -143,8 +157,9 @@ async fn delete_dataset(
     // replace graphs but not drop a whole dataset (irreversible; also removes
     // docs, SHACL and metadata). The user needs write permission on the
     // dataset (root admin / owning-team admin).
-    let Some(user_iri) = ingest::authenticate_user(&state, &headers, &cookies) else {
-        return ingest::unauthorized_response();
+    let user_iri = match require_user(&state, &headers, &cookies) {
+        Ok(u) => u,
+        Err(r) => return r,
     };
     if !auth::can_write_dataset(&state.store_manager.system, &user_iri, &name) {
         return (
@@ -172,14 +187,18 @@ struct SearchParams {
 async fn entity_search(
     State(state): State<AppState>,
     Query(params): Query<SearchParams>,
-) -> Result<Json<Vec<shacl::SearchResult>>, (StatusCode, String)> {
-    let store = state.store_manager.get_dataset(&params.dataset).ok_or((
-        StatusCode::NOT_FOUND,
-        format!("Dataset '{}' not found", params.dataset),
-    ))?;
-
-    let results = shacl::search_entities(&store, &params.q, params.class.as_deref());
-    Ok(Json(results))
+    headers: HeaderMap,
+    cookies: Cookies,
+) -> Response {
+    let principal = match Principal::from_request(&state, &headers, &cookies) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Ok(dataset) = access::read_dataset(&state, &principal, &params.dataset) else {
+        return access::not_found();
+    };
+    let results = shacl::search_entities(dataset.store(), &params.q, params.class.as_deref());
+    Json(results).into_response()
 }
 
 #[cfg(test)]
@@ -736,6 +755,10 @@ mod tests {
         state
             .store_manager
             .create_dataset("root/search-test")
+            .unwrap();
+        state
+            .store_manager
+            .insert_dataset_metadata("root/search-test")
             .unwrap();
         let ds = state.store_manager.get_dataset("root/search-test").unwrap();
         sparql_update(

@@ -7,6 +7,7 @@ use axum::{Form, Router, routing::get};
 use serde::Deserialize;
 use tower_cookies::Cookies;
 
+use crate::access::{self, Action, DatasetRead, Object, Principal};
 use crate::auth;
 use crate::migrate_io;
 use crate::state::AppState;
@@ -137,12 +138,12 @@ async fn index(
 
     if session.is_some() {
         // Logged in: show root team page
-        return team_page(&state, &[], &cookies, 1).await;
+        return team_page(&state, &Principal::from_session(session.as_ref()), &[], 1).await;
     }
 
-    // Anonymous: show public landing page
+    // Anonymous: show public landing page — the datasets anyone may read.
     let admin = false;
-    let datasets = auth::get_public_datasets(&state.store_manager.system);
+    let datasets = access::readable_datasets(&state, &Principal::Anonymous);
 
     let tmpl = state
         .templates
@@ -153,15 +154,15 @@ async fn index(
         .render(minijinja::context! {
             username => Option::<String>::None,
             is_admin => admin,
-            datasets => datasets.iter().map(|d| {
-                let (team_name, short_name) = match d.name.rsplit_once('/') {
+            datasets => datasets.iter().map(|name| {
+                let (team_name, short_name) = match name.rsplit_once('/') {
                     Some((team, name)) => {
                         let display_team = if team == "root" { "Root".to_string() } else { team.to_string() };
                         (display_team, name.to_string())
                     }
-                    None => ("Root".to_string(), d.name.clone()),
+                    None => ("Root".to_string(), name.clone()),
                 };
-                let base = dataset_base_url(&d.name);
+                let base = dataset_base_url(name);
                 minijinja::context! {
                     name => short_name,
                     team => team_name,
@@ -453,23 +454,16 @@ async fn delete_dataset_web(
     }
 }
 
+/// The YASGUI editor page of a dataset the caller was granted to read.
 pub async fn dataset_query(
     state: &AppState,
-    dataset_name: &str,
+    principal: &Principal,
+    dataset: &DatasetRead,
     url_prefix: &str,
-    cookies: &Cookies,
     initial_query: Option<&str>,
 ) -> Result<Html<String>, (StatusCode, String)> {
-    // Check dataset exists
-    if state.store_manager.get_dataset(dataset_name).is_none() {
-        return Err((
-            StatusCode::NOT_FOUND,
-            format!("Dataset '{}' not found", dataset_name),
-        ));
-    }
-
-    let session = get_username(cookies, state);
-    let admin = is_root_admin(&session, state);
+    let dataset_name = dataset.name();
+    let admin = principal.is_root_admin(&state.store_manager.system);
 
     // Extract short name and team path for display
     let display_name = dataset_name.rsplit('/').next().unwrap_or(dataset_name);
@@ -501,7 +495,7 @@ pub async fn dataset_query(
 
     let html = tmpl
         .render(minijinja::context! {
-            username => session.map(|s| s.username),
+            username => principal.username(),
             is_admin => admin,
             dataset_name => display_name,
             qualified_name => dataset_name,
@@ -514,14 +508,18 @@ pub async fn dataset_query(
     Ok(Html(html))
 }
 
+/// A team's page. The datasets and files it lists are exactly those the
+/// principal may read (`access`), including the files of sub-teams; an
+/// anonymous visitor reaches it only for a team with a public dataset (the
+/// dispatcher checks) and sees the public datasets, no files, no members.
 pub async fn team_page(
     state: &AppState,
+    principal: &Principal,
     team_segments: &[String],
-    cookies: &Cookies,
     files_page: u32,
 ) -> Result<Html<String>, (StatusCode, String)> {
-    let session = get_username(cookies, state);
-    let admin = is_root_admin(&session, state);
+    let system = &state.store_manager.system;
+    let admin = principal.is_root_admin(system);
 
     let team_path = team_segments.join("/");
     let team_name = team_segments.last().map(|s| s.as_str()).unwrap_or("Root");
@@ -538,15 +536,14 @@ pub async fn team_page(
     // anonymous visitors are allowed here only when the caller established the
     // team has a Public dataset (content::team_has_public_dataset), and they see
     // a public-only view (datasets/files filtered, no admin controls) below.
-    if !team_segments.is_empty() {
-        if let (Some(iri), Some(s)) = (team_iri.as_ref(), session.as_ref()) {
-            if !auth::can_see_team(&state.store_manager.system, &s.user_iri, iri) {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    "You do not have access to this team".into(),
-                ));
-            }
-        }
+    if !team_segments.is_empty()
+        && let (Some(iri), Some(user_iri)) = (team_iri.as_ref(), principal.user_iri())
+        && !auth::can_see_team(system, user_iri, iri)
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "You do not have access to this team".into(),
+        ));
     }
 
     // Build breadcrumbs: each ancestor team as (name, url)
@@ -561,50 +558,45 @@ pub async fn team_page(
 
     // Check if current user is admin of this specific team
     let is_team_admin = admin
-        || session.as_ref().map_or(false, |s| {
-            team_iri.as_ref().map_or(false, |iri| {
-                let iri_clean = iri.trim_matches(|c| c == '<' || c == '>');
-                auth::get_user_admin_teams(&state.store_manager.system, &s.user_iri)
-                    .iter()
-                    .any(|t| t.iri.trim_matches(|c| c == '<' || c == '>') == iri_clean)
-            })
+        || principal.user_iri().is_some_and(|user_iri| {
+            team_iri
+                .as_ref()
+                .is_some_and(|iri| auth::is_team_admin(system, user_iri, iri))
         });
 
-    // Get sub-teams (filtered by visibility) and datasets
-    let sub_teams = if let Some(ref s) = session {
-        auth::get_visible_sub_teams(&state.store_manager.system, &s.user_iri, team_segments)
-    } else {
-        Vec::new()
+    // Get sub-teams (filtered by visibility) and the readable datasets of
+    // this team and its sub-teams (the root page lists every readable one).
+    let sub_teams = match principal.user_iri() {
+        Some(user_iri) => auth::get_visible_sub_teams(system, user_iri, team_segments),
+        None => Vec::new(),
     };
-    let mut datasets = auth::get_team_datasets_by_path(&state.store_manager.system, team_segments);
-    if session.is_none() {
-        // Anonymous public view: only Public datasets.
-        let public = auth::get_public_datasets(&state.store_manager.system);
-        datasets.retain(|d| public.iter().any(|p| p.name == d.name));
-    }
+    let dataset_prefix = if team_segments.is_empty() {
+        String::new()
+    } else {
+        format!("{team_path}/")
+    };
+    let datasets: Vec<String> = access::readable_datasets(state, principal)
+        .into_iter()
+        .filter(|name| name.starts_with(&dataset_prefix))
+        .collect();
 
     // Get team members (recursive) if admin
     let members = if is_team_admin {
-        team_iri.as_ref().map_or(Vec::new(), |iri| {
-            auth::get_team_members_recursive(&state.store_manager.system, iri)
-        })
+        team_iri
+            .as_ref()
+            .map_or(Vec::new(), |iri| auth::get_team_members_recursive(system, iri))
     } else {
         Vec::new()
     };
 
-    // Get files for this team
+    // The files of this team and its sub-teams that the principal may read
+    // (none for an anonymous visitor: file reading needs a login).
     let team_path_for_files = if team_segments.is_empty() {
         "root".to_string()
     } else {
         team_path.clone()
     };
-    // Files are shown to authenticated viewers only; anonymous gets the
-    // public-only view (datasets, not the team's papers).
-    let all_files = if session.is_some() {
-        super::files::list_files_recursive(state, &team_path_for_files)
-    } else {
-        Vec::new()
-    };
+    let all_files = super::files::list_readable_files(state, principal, &team_path_for_files);
     let files_per_page: usize = 10;
     let total_files = all_files.len();
     let total_pages = ((total_files + files_per_page - 1) / files_per_page).max(1);
@@ -616,16 +608,12 @@ pub async fn team_page(
         .take(files_per_page)
         .collect();
     let can_upload = is_team_admin
-        || session.as_ref().map_or(false, |s| {
-            team_iri.as_ref().map_or(false, |iri| {
-                auth::can_access_files(
-                    &state.store_manager.system,
-                    &s.user_iri,
-                    iri,
-                    auth::FileAction::Write,
-                )
-            })
-        });
+        || access::allows(
+            system,
+            principal,
+            Action::Write,
+            Object::TeamFiles(&team_path_for_files),
+        );
 
     let team_url_prefix = if team_segments.is_empty() {
         String::new()
@@ -640,7 +628,7 @@ pub async fn team_page(
 
     let html = tmpl
         .render(minijinja::context! {
-            username => session.map(|s| s.username),
+            username => principal.username(),
             is_admin => admin,
             is_team_admin => is_team_admin,
             team_name => team_name,
@@ -650,14 +638,14 @@ pub async fn team_page(
             sub_teams => sub_teams.iter().map(|t| minijinja::context! {
                 name => t.name,
             }).collect::<Vec<_>>(),
-            datasets => datasets.iter().map(|d| {
+            datasets => datasets.iter().map(|name| {
                 // Relative display name from the current team.
                 let display = if team_path.is_empty() {
-                    d.name.strip_prefix("root/").unwrap_or(&d.name).to_string()
+                    name.strip_prefix("root/").unwrap_or(name).to_string()
                 } else {
-                    d.name.strip_prefix(&format!("{}/", team_path)).unwrap_or(&d.name).to_string()
+                    name.strip_prefix(&format!("{}/", team_path)).unwrap_or(name).to_string()
                 };
-                let base = dataset_base_url(&d.name);
+                let base = dataset_base_url(name);
                 minijinja::context! {
                     name => display,
                     url => format!("{base}/"),                 // documentation
@@ -725,7 +713,15 @@ async fn user_profile(
     let admin_teams = auth::get_user_admin_teams(&state.store_manager.system, &user_info.iri);
     let admin_team_iris: Vec<_> = admin_teams.iter().map(|t| &t.iri).collect();
 
-    let datasets = auth::get_user_datasets(&state.store_manager.system, &user_info.iri);
+    // The datasets the profile's user may read — but only those the viewer
+    // may read too, so a profile never names a dataset hidden from its viewer.
+    let viewer = Principal::from_session(session.as_ref());
+    let viewer_can_read = access::readable_datasets(&state, &viewer);
+    let datasets: Vec<String> =
+        access::readable_datasets(&state, &Principal::user(&user_info.iri, &profile_name))
+            .into_iter()
+            .filter(|name| viewer_can_read.contains(name))
+            .collect();
 
     let tmpl = state
         .templates
@@ -741,13 +737,13 @@ async fn user_profile(
                 name => t.name,
                 is_admin => admin_team_iris.contains(&&t.iri),
             }).collect::<Vec<_>>(),
-            datasets => datasets.iter().map(|d| {
-                let (team_prefix, short_name) = match d.name.rsplit_once('/') {
+            datasets => datasets.iter().map(|qualified| {
+                let (team_prefix, short_name) = match qualified.rsplit_once('/') {
                     Some((team, name)) => {
                         let prefix = if team == "root" { String::new() } else { format!("/{}", team) };
                         (prefix, name.to_string())
                     }
-                    None => (String::new(), d.name.clone()),
+                    None => (String::new(), qualified.clone()),
                 };
                 minijinja::context! {
                     name => short_name,
@@ -1374,27 +1370,17 @@ async fn upload_file(
         format!("/{}", team_path)
     };
 
-    // Check permissions
-    let team_iri = match auth::resolve_team_path(
-        &state.store_manager.system,
-        &if team_path == "root" {
-            Vec::new()
-        } else {
-            team_path.split('/').map(|s| s.to_string()).collect()
-        },
-    ) {
-        Some(iri) => iri,
-        None => return (StatusCode::NOT_FOUND, "Team not found").into_response(),
+    // Permission: a read refusal is a 404 (like an unknown team), then the
+    // write rule.
+    let principal = Principal::from_session(Some(&session));
+    let files = match access::write_team_files(&state, &principal, &team_path, Action::Write) {
+        Ok(f) => f,
+        Err(access::Refused::Unauthenticated) => return Redirect::to("/_login").into_response(),
+        Err(access::Refused::NotFound) => return access::not_found(),
+        Err(access::Refused::Forbidden) => {
+            return (StatusCode::FORBIDDEN, "Not authorized to upload files").into_response();
+        }
     };
-
-    if !auth::can_access_files(
-        &state.store_manager.system,
-        &session.user_iri,
-        &team_iri,
-        auth::FileAction::Write,
-    ) {
-        return (StatusCode::FORBIDDEN, "Not authorized to upload files").into_response();
-    }
 
     let file_size = data.len();
     let uuid = uuid::Uuid::new_v4().to_string();
@@ -1419,7 +1405,7 @@ async fn upload_file(
     }
 
     // Insert metadata into catalog
-    let catalog = match state.store_manager.get_or_create_file_catalog(&team_path) {
+    let catalog = match files.catalog_or_create(&state) {
         Ok(c) => c,
         Err(e) => {
             return (
@@ -1583,25 +1569,18 @@ async fn upload_file(
 
 // ─── Entity Editor ──────────────────────────────────────────────
 
+/// The entity editor of a dataset the caller was granted to read.
 pub async fn entity_editor(
     state: &AppState,
-    dataset_name: &str,
+    principal: &Principal,
+    dataset: &DatasetRead,
     url_prefix: &str,
-    cookies: &Cookies,
 ) -> Result<Html<String>, (StatusCode, String)> {
-    let session = get_username(cookies, state);
-    let admin = is_root_admin(&session, state);
-
-    // Check dataset exists
-    if state.store_manager.get_dataset(dataset_name).is_none() {
-        return Err((
-            StatusCode::NOT_FOUND,
-            format!("Dataset '{}' not found", dataset_name),
-        ));
-    }
+    let dataset_name = dataset.name();
+    let admin = principal.is_root_admin(&state.store_manager.system);
 
     // Parse SHACL shapes from the dataset's SHACL store
-    let shapes_json = match state.store_manager.get_shacl_store(dataset_name) {
+    let shapes_json = match dataset.shacl_store(state) {
         Some(shacl_store) => {
             let descriptors = crate::shacl::parse_shapes_from_store(&shacl_store);
             crate::shacl::form_descriptors_to_json(&descriptors)
@@ -1634,7 +1613,7 @@ pub async fn entity_editor(
 
     let html = tmpl
         .render(minijinja::context! {
-            username => session.map(|s| s.username),
+            username => principal.username(),
             is_admin => admin,
             dataset_name => display_name,
             url_prefix => url_prefix,

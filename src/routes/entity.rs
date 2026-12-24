@@ -705,6 +705,7 @@ fn build_annotation_delete(ann_iri: &str, subject_iri: &str, username: &str) -> 
 
 /// Edit or delete one note on `subject_iri` (issue #2) — the `action=edit` /
 /// `action=delete` branch of the `_entity/{id}` and `_view?iri=` POSTs.
+/// `store` is the dataset the caller was granted to read (issue #17).
 /// `note_id` is the client-supplied `<uuid>` of the note. Authorization is
 /// decided here, against the store: 401 without a session, 404 when no note
 /// with that id is attached to `subject_iri` (malformed, unknown, or another
@@ -719,7 +720,7 @@ fn build_annotation_delete(ann_iri: &str, subject_iri: &str, username: &str) -> 
 #[allow(clippy::too_many_arguments)]
 pub async fn mutate_annotation(
     state: &AppState,
-    dataset_name: &str,
+    store: &Store,
     url_prefix: &str,
     subject_iri: &str,
     username: Option<&str>,
@@ -733,13 +734,10 @@ pub async fn mutate_annotation(
     let Some(username) = username else {
         return (StatusCode::UNAUTHORIZED, "Log in to edit or delete notes").into_response();
     };
-    let Some(store) = state.store_manager.get_dataset(dataset_name) else {
-        return (StatusCode::NOT_FOUND, "Dataset not found").into_response();
-    };
     let Some(ann_iri) = annotation_iri_from_id(note_id) else {
         return (StatusCode::NOT_FOUND, "Unknown note").into_response();
     };
-    let Some(author) = annotation_author(&store, &ann_iri, subject_iri) else {
+    let Some(author) = annotation_author(store, &ann_iri, subject_iri) else {
         return (StatusCode::NOT_FOUND, "Unknown note").into_response();
     };
     if author.as_deref() != Some(username) {
@@ -780,14 +778,14 @@ pub async fn mutate_annotation(
         }
         NoteAction::Delete => build_annotation_delete(&ann_iri, subject_iri, username),
     };
-    match sparql_update(&store, &update) {
+    match sparql_update(store, &update) {
         Ok(()) => match (reply, action) {
             (NoteReply::Redirect, NoteAction::Edit { .. }) => {
                 Redirect::to(&format!("{view_href}#note-{note_id}")).into_response()
             }
             (NoteReply::Redirect, NoteAction::Delete) => Redirect::to(&view_href).into_response(),
             (NoteReply::Fragment, NoteAction::Edit { .. }) => {
-                render_note_fragment(state, &store, subject_iri, note_id, username, url_prefix)
+                render_note_fragment(state, store, subject_iri, note_id, username, url_prefix)
             }
             (NoteReply::Fragment, NoteAction::Delete) => StatusCode::NO_CONTENT.into_response(),
         },
@@ -802,8 +800,9 @@ pub async fn mutate_annotation(
 /// Add a note to an arbitrary resource `subject_iri` (Epic H, generalised to
 /// all resource/term views — the `_view?iri=` POST). Caller MUST have enforced
 /// a logged-in session (both POST routes do — neither `_entity` nor `_view` is
-/// in the write-exempt list, so anonymous is redirected to login); `username`
-/// is that user. INSERTs an `oa:Annotation` into the annotations graph with the
+/// in the write-exempt list, so anonymous is redirected to login) and the
+/// read permission on the dataset (`store` comes from its grant, issue #17);
+/// `username` is that user. INSERTs an `oa:Annotation` into the annotations graph with the
 /// text/creator escaped and the timestamp taken server-side via SPARQL `NOW()`.
 /// The note id is minted here ([`mint_note_id`]), so with
 /// [`NoteReply::Redirect`] the PRG redirect lands on the new note's anchor
@@ -811,7 +810,7 @@ pub async fn mutate_annotation(
 /// is returned rendered.
 pub async fn add_annotation_iri(
     state: &AppState,
-    dataset_name: &str,
+    store: &Store,
     url_prefix: &str,
     subject_iri: &str,
     username: &str,
@@ -841,18 +840,15 @@ pub async fn add_annotation_iri(
         )
             .into_response();
     }
-    let Some(store) = state.store_manager.get_dataset(dataset_name) else {
-        return (StatusCode::NOT_FOUND, "Dataset not found").into_response();
-    };
     let note_id = mint_note_id();
     let update = build_annotation_insert(subject_iri, note, username, &note_id);
-    match sparql_update(&store, &update) {
+    match sparql_update(store, &update) {
         Ok(()) => match reply {
             NoteReply::Redirect => {
                 Redirect::to(&format!("{view_href}#note-{note_id}")).into_response()
             }
             NoteReply::Fragment => {
-                render_note_fragment(state, &store, subject_iri, &note_id, username, url_prefix)
+                render_note_fragment(state, store, subject_iri, &note_id, username, url_prefix)
             }
         },
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Insert error: {e}")).into_response(),
@@ -1116,7 +1112,7 @@ fn entity_not_found(state: &AppState, subject_iri: &str, format: &str) -> Respon
 #[allow(clippy::too_many_arguments)] // mirrors `serve_resource`
 pub async fn serve_entity(
     state: &AppState,
-    dataset_name: &str,
+    store: &Store,
     url_prefix: &str,
     id: &str,
     headers: &HeaderMap,
@@ -1127,7 +1123,7 @@ pub async fn serve_entity(
     let subject_iri = format!("{ENTITY_BASE}{id}");
     serve_resource(
         state,
-        dataset_name,
+        store,
         url_prefix,
         &subject_iri,
         headers,
@@ -1139,14 +1135,15 @@ pub async fn serve_entity(
 }
 
 /// Serve a local view of an arbitrary resource `subject_iri` (the generic
-/// `_view?iri=<encoded>` route — Epic G). Negotiates the representation from
-/// `Accept` exactly like the entity route; the HTML view is the generalised
-/// per-resource page. `url_prefix` is the dataset base used to build native
-/// (view→view) links, e.g. `/mlips/_ds/mlips`.
+/// `_view?iri=<encoded>` route — Epic G) in the granted dataset `store`.
+/// Negotiates the representation from `Accept` exactly like the entity route;
+/// the HTML view is the generalised per-resource page. `url_prefix` is the
+/// dataset base used to build native (view→view) links, e.g.
+/// `/mlips/_ds/mlips`.
 #[allow(clippy::too_many_arguments)] // route-dispatch signature: request facts + `?page=`
 pub async fn serve_resource(
     state: &AppState,
-    dataset_name: &str,
+    store: &Store,
     url_prefix: &str,
     subject_iri: &str,
     headers: &HeaderMap,
@@ -1164,25 +1161,14 @@ pub async fn serve_resource(
         return (StatusCode::BAD_REQUEST, "Malformed resource IRI").into_response();
     }
 
-    let store = match state.store_manager.get_dataset(dataset_name) {
-        Some(s) => s,
-        None => {
-            return (
-                StatusCode::NOT_FOUND,
-                format!("Dataset '{dataset_name}' not found"),
-            )
-                .into_response();
-        }
-    };
-
     let subject_iri = subject_iri.to_string();
 
     // Existence: at least one forward or reverse triple.
     let exists = matches!(
-        sparql_query_union(&store, &format!("ASK {{ <{subject_iri}> ?p ?o }}")),
+        sparql_query_union(store, &format!("ASK {{ <{subject_iri}> ?p ?o }}")),
         Ok(QueryResults::Boolean(true))
     ) || matches!(
-        sparql_query_union(&store, &format!("ASK {{ ?s ?p <{subject_iri}> }}")),
+        sparql_query_union(store, &format!("ASK {{ ?s ?p <{subject_iri}> }}")),
         Ok(QueryResults::Boolean(true))
     );
     if !exists {
@@ -1195,7 +1181,7 @@ pub async fn serve_resource(
             let q = format!(
                 r#"CONSTRUCT {{ <{subject_iri}> ?p ?o }} WHERE {{ <{subject_iri}> ?p ?o }}"#
             );
-            let triples = match sparql_query_union(&store, &q) {
+            let triples = match sparql_query_union(store, &q) {
                 Ok(QueryResults::Graph(t)) => t,
                 _ => return (StatusCode::INTERNAL_SERVER_ERROR, "Query error").into_response(),
             };
@@ -1217,23 +1203,23 @@ pub async fn serve_resource(
         }
         None => {
             // HTML view (default). Rewrite native hrefs against this dataset.
-            let mut forward = forward_rows(&store, &subject_iri);
+            let mut forward = forward_rows(store, &subject_iri);
             for r in &mut forward {
                 if r.kind == "iri" {
                     r.target_href = native_href(&r.target_iri, url_prefix);
                 }
             }
-            let types = types_of(&store, &subject_iri);
+            let types = types_of(store, &subject_iri);
             let kind = resource_kind(&types);
             // On a class view the `rdf:type` back-links are the instance list
             // (collapsed and paginated below), so the table leaves them out.
-            let mut reverse = reverse_rows(&store, &subject_iri, kind == "class");
+            let mut reverse = reverse_rows(store, &subject_iri, kind == "class");
             for r in &mut reverse {
                 if r.source_kind == "iri" {
                     r.source_href = native_href(&r.source_iri, url_prefix);
                 }
             }
-            let label = lookup_label(&store, &subject_iri);
+            let label = lookup_label(store, &subject_iri);
 
             // Self permalink (the concon-native view URL: `_entity/{id}` for
             // an entity, `_view?iri=…` for any other resource); also the base
@@ -1246,25 +1232,25 @@ pub async fn serve_resource(
             // collapsed and paginated (issue #4); `?page=` selects the page.
             let instances = (kind == "class").then(|| {
                 paginate(
-                    class_instance_count(&store, &subject_iri),
+                    class_instance_count(store, &subject_iri),
                     page,
                     RESOURCE_LIST_PAGE_SIZE,
                     &self_href,
                     "instances",
                     |offset, limit| {
-                        class_instances(&store, &subject_iri, url_prefix, offset, limit)
+                        class_instances(store, &subject_iri, url_prefix, offset, limit)
                     },
                 )
             });
             let usages = (kind == "property").then(|| {
                 paginate(
-                    property_usage_count(&store, &subject_iri),
+                    property_usage_count(store, &subject_iri),
                     page,
                     RESOURCE_LIST_PAGE_SIZE,
                     &self_href,
                     "usages",
                     |offset, limit| {
-                        property_usages(&store, &subject_iri, url_prefix, offset, limit)
+                        property_usages(store, &subject_iri, url_prefix, offset, limit)
                     },
                 )
             });
@@ -1273,7 +1259,7 @@ pub async fn serve_resource(
             // the view; the add-note form is shown to any logged-in user, on
             // every resource/term view (the POST routes handle both
             // `_entity/{id}` and `_view?iri=`). The form posts to `self_href`.
-            let annotations = annotations_of(&store, &subject_iri, username.as_deref());
+            let annotations = annotations_of(store, &subject_iri, username.as_deref());
             let can_annotate = username.is_some();
 
             // Breadcrumb (Home / <team> / <dataset> / <entity>), same parts as
@@ -1619,11 +1605,12 @@ mlips:usesFramework a owl:ObjectProperty .
         use crate::markdown::MAX_NOTE_BYTES;
         let state = AppState::new().unwrap();
         state.store_manager.create_dataset("t/d").unwrap();
+        let store = state.store_manager.get_dataset("t/d").unwrap();
         let subject = "https://w3id.org/mlips#Method";
         let too_long = "x".repeat(MAX_NOTE_BYTES + 1);
         let resp = add_annotation_iri(
             &state,
-            "t/d",
+            &store,
             "/t/_ds/d",
             subject,
             "alice",
@@ -1632,7 +1619,6 @@ mlips:usesFramework a owl:ObjectProperty .
         )
         .await;
         assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        let store = state.store_manager.get_dataset("t/d").unwrap();
         assert!(
             annotations_of(&store, subject, None).is_empty(),
             "nothing stored"
@@ -1641,7 +1627,7 @@ mlips:usesFramework a owl:ObjectProperty .
         let at_cap = "y".repeat(MAX_NOTE_BYTES);
         let resp = add_annotation_iri(
             &state,
-            "t/d",
+            &store,
             "/t/_ds/d",
             subject,
             "alice",
@@ -2103,7 +2089,7 @@ mlips:usesFramework a owl:ObjectProperty .
 
         let resp = mutate_annotation(
             &state,
-            "t/d",
+            &store,
             "/t/_ds/d",
             subject,
             Some("alice"),
@@ -2148,7 +2134,7 @@ mlips:usesFramework a owl:ObjectProperty .
         // A second edit replaces the stamp instead of accumulating stamps.
         let resp = mutate_annotation(
             &state,
-            "t/d",
+            &store,
             "/t/_ds/d",
             subject,
             Some("alice"),
@@ -2185,7 +2171,7 @@ mlips:usesFramework a owl:ObjectProperty .
         ] {
             let resp = mutate_annotation(
                 &state,
-                "t/d",
+                &store,
                 "/t/_ds/d",
                 subject,
                 user,
@@ -2221,7 +2207,7 @@ mlips:usesFramework a owl:ObjectProperty .
         ] {
             let resp = mutate_annotation(
                 &state,
-                "t/d",
+                &store,
                 "/t/_ds/d",
                 subject,
                 Some("alice"),
@@ -2235,7 +2221,7 @@ mlips:usesFramework a owl:ObjectProperty .
         // The real note, addressed through another resource's view.
         let resp = mutate_annotation(
             &state,
-            "t/d",
+            &store,
             "/t/_ds/d",
             other,
             Some("alice"),
@@ -2247,7 +2233,7 @@ mlips:usesFramework a owl:ObjectProperty .
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let resp = mutate_annotation(
             &state,
-            "t/d",
+            &store,
             "/t/_ds/d",
             other,
             Some("alice"),
@@ -2258,20 +2244,6 @@ mlips:usesFramework a owl:ObjectProperty .
         .await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         assert_eq!(note_quad_count(&store, &id), 5, "nothing touched");
-        // Unknown dataset.
-        let resp = mutate_annotation(
-            &state,
-            "t/nope",
-            "/t/_ds/nope",
-            subject,
-            Some("alice"),
-            &id,
-            NoteAction::Delete,
-            NoteReply::Redirect,
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-
         // A creator-less note (written outside the application) belongs to
         // nobody.
         let orphan = format!("{ANNOTATION_BASE}0b1c2d3e-4f50-4617-8899-aabbccddeeff");
@@ -2285,7 +2257,7 @@ mlips:usesFramework a owl:ObjectProperty .
         .unwrap();
         let resp = mutate_annotation(
             &state,
-            "t/d",
+            &store,
             "/t/_ds/d",
             subject,
             Some("anonymous"),
@@ -2319,7 +2291,7 @@ mlips:usesFramework a owl:ObjectProperty .
 
         let resp = mutate_annotation(
             &state,
-            "t/d",
+            &store,
             "/t/_ds/d",
             subject,
             Some("alice"),
@@ -2354,7 +2326,7 @@ mlips:usesFramework a owl:ObjectProperty .
         // Deleting it again is 404.
         let resp = mutate_annotation(
             &state,
-            "t/d",
+            &store,
             "/t/_ds/d",
             subject,
             Some("alice"),
@@ -2378,7 +2350,7 @@ mlips:usesFramework a owl:ObjectProperty .
         let too_long = "x".repeat(MAX_NOTE_BYTES + 1);
         let resp = mutate_annotation(
             &state,
-            "t/d",
+            &store,
             "/t/_ds/d",
             subject,
             Some("alice"),
@@ -2394,7 +2366,7 @@ mlips:usesFramework a owl:ObjectProperty .
 
         let resp = mutate_annotation(
             &state,
-            "t/d",
+            &store,
             "/t/_ds/d",
             subject,
             Some("alice"),
@@ -2411,7 +2383,7 @@ mlips:usesFramework a owl:ObjectProperty .
         let at_cap = "y".repeat(MAX_NOTE_BYTES);
         let resp = mutate_annotation(
             &state,
-            "t/d",
+            &store,
             "/t/_ds/d",
             subject,
             Some("alice"),
@@ -2469,10 +2441,11 @@ mlips:usesFramework a owl:ObjectProperty .
     async fn add_redirects_onto_the_new_note() {
         let state = AppState::new().unwrap();
         state.store_manager.create_dataset("t/d").unwrap();
+        let store = state.store_manager.get_dataset("t/d").unwrap();
         let subject = "https://w3id.org/mlips/entity/kumar2025";
         let resp = add_annotation_iri(
             &state,
-            "t/d",
+            &store,
             "/t/_ds/d",
             subject,
             "alice",
@@ -2488,7 +2461,6 @@ mlips:usesFramework a owl:ObjectProperty .
         let (back, id) = location.split_once("#note-").expect("anchor");
         assert_eq!(back, "/t/_ds/d/_entity/kumar2025");
         assert!(is_uuid(id), "{id}");
-        let store = state.store_manager.get_dataset("t/d").unwrap();
         let rows = annotations_of(&store, subject, None);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, id);
@@ -2500,10 +2472,11 @@ mlips:usesFramework a owl:ObjectProperty .
     async fn fragment_reply_is_the_rendered_note() {
         let state = AppState::new().unwrap();
         state.store_manager.create_dataset("t/d").unwrap();
+        let store = state.store_manager.get_dataset("t/d").unwrap();
         let subject = "https://w3id.org/mlips/entity/kumar2025";
         let resp = add_annotation_iri(
             &state,
-            "t/d",
+            &store,
             "/t/_ds/d",
             subject,
             "alice",
@@ -2535,13 +2508,12 @@ mlips:usesFramework a owl:ObjectProperty .
             li.contains(r#"action="/t/_ds/d/_entity/kumar2025""#),
             "{li}"
         );
-        let store = state.store_manager.get_dataset("t/d").unwrap();
         let id = annotations_of(&store, subject, None)[0].id.clone();
         assert!(li.contains(&format!(r#"id="note-{id}""#)));
 
         let resp = mutate_annotation(
             &state,
-            "t/d",
+            &store,
             "/t/_ds/d",
             subject,
             Some("alice"),
@@ -2560,7 +2532,7 @@ mlips:usesFramework a owl:ObjectProperty .
 
         let resp = mutate_annotation(
             &state,
-            "t/d",
+            &store,
             "/t/_ds/d",
             subject,
             Some("alice"),

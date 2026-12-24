@@ -9,10 +9,10 @@
 //! rows via `sparql::format_results`). Query-only is enforced structurally:
 //! `parse_query` rejects UPDATE syntax exactly as `_sparql` does.
 //!
-//! Visibility is enforced by the caller (`content.rs`): `_mcp` sits in the same
-//! public-read gate as `_sparql`, so a public dataset is open and a private one
-//! is login/404 to anonymous callers — this module never sees a request it is
-//! not allowed to answer.
+//! Visibility is enforced by the caller (`content.rs`): the handler receives
+//! the dataset store from an `access::read_dataset` grant (issue #17), so this
+//! module never sees a request it is not allowed to answer and cannot look a
+//! dataset up by itself.
 //!
 //! Everything the tools expose is derived **generically** from the dataset's
 //! own named graphs via union-graph SPARQL — no per-dataset (e.g. MLIPs)
@@ -29,7 +29,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::sparql;
-use crate::state::AppState;
 use crate::store::{QUERY_TIMEOUT, sparql_query_union_timeout};
 
 /// MCP protocol revision advertised when the client does not request one. The
@@ -48,9 +47,9 @@ struct JsonRpcRequest {
     params: Value,
 }
 
-/// Handle one MCP JSON-RPC message POSTed to `…/_ds/{ds}/_mcp`. The caller has
-/// already enforced visibility (public dataset, or authenticated).
-pub fn handle(state: &AppState, dataset_name: &str, body: &str) -> Response {
+/// Handle one MCP JSON-RPC message POSTed to `…/_ds/{ds}/_mcp` on the granted
+/// dataset `store`.
+pub fn handle(store: &Store, body: &str) -> Response {
     let req: JsonRpcRequest = match serde_json::from_str(body) {
         Ok(r) => r,
         Err(e) => {
@@ -66,7 +65,7 @@ pub fn handle(state: &AppState, dataset_name: &str, body: &str) -> Response {
         "initialize" => Some(rpc_result(id, initialize_result(&req.params))),
         "ping" => Some(rpc_result(id, json!({}))),
         "tools/list" => Some(rpc_result(id, json!({ "tools": tools_list() }))),
-        "tools/call" => Some(handle_tools_call(state, dataset_name, id, &req.params)),
+        "tools/call" => Some(handle_tools_call(store, id, &req.params)),
         // Unknown *notifications* (e.g. `notifications/initialized`) are ignored.
         _ if is_notification => None,
         other => Some(rpc_error(id, -32601, &format!("Method not found: {other}"))),
@@ -80,8 +79,8 @@ pub fn handle(state: &AppState, dataset_name: &str, body: &str) -> Response {
 
 /// `GET …/_mcp`: this endpoint offers no server-initiated (SSE) stream — it is
 /// stateless and request/response only — so a stream open is declined. The
-/// visibility gate still applies (private datasets 404 to anonymous callers
-/// before reaching here), so returning 405 does not leak dataset existence.
+/// caller has already checked the read permission (a dataset the caller may
+/// not read is 404 before reaching here), so 405 does not leak existence.
 pub fn handle_get() -> Response {
     (
         StatusCode::METHOD_NOT_ALLOWED,
@@ -139,21 +138,17 @@ fn tools_list() -> Value {
     ])
 }
 
-fn handle_tools_call(state: &AppState, dataset_name: &str, id: Value, params: &Value) -> Value {
+fn handle_tools_call(store: &Store, id: Value, params: &Value) -> Value {
     let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
 
-    let Some(store) = state.store_manager.get_dataset(dataset_name) else {
-        return rpc_error(id, -32602, &format!("Dataset '{dataset_name}' not found"));
-    };
-
     match name {
-        "get-schema" => tool_text(id, get_schema(&store)),
+        "get-schema" => tool_text(id, get_schema(store)),
         "run-sparql" => {
             let Some(query) = arguments.get("query").and_then(|v| v.as_str()) else {
                 return tool_error(id, "Missing required 'query' argument");
             };
-            match run_sparql(&store, query) {
+            match run_sparql(store, query) {
                 Ok((body, truncated)) => {
                     // Data goes in its own block, kept well-formed; truncation
                     // (if any) is a separate note block so parsing the data

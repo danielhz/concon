@@ -19,38 +19,11 @@ Every dataset has exactly one visibility level, set via the
 
 ** TeamOnlyVisibility
 
-- Visible only to users who have been granted access within the owning team.
-- A user can see a TeamOnly dataset if any of the following hold:
-  - The user is an admin of the owning team (via =mlipe:hasAdmin=).
-  - The user has a role in the owning team that permits =mlipe:QueryAction=.
-- Being a member of the root team is not sufficient. Regular users cannot
-  see TeamOnly datasets in the root team unless explicitly granted access
-  through a role or admin status.
+- Visible only to users granted access in the owning team or in a team above it. Who exactly may read a team-only dataset (admins, roles permitting =mlipe:QueryAction=, root admins; team membership alone is not enough) is stated in =access.org=, the one document for the read rules.
 
-** Root team admin override
+* Who may read a dataset
 
-Users who are admins of the root team (=mlipe:hasAdmin= on the team with no
-=mlipe:hasParentTeam=) can see *all* datasets regardless of visibility level.
-This is a system-wide administrative privilege.
-
-* Visibility resolution logic
-
-The system determines which datasets a user can see as follows:
-
-#+begin_src text
-if user is root team admin:
-    show ALL datasets
-else if user is authenticated:
-    show datasets where:
-        visibility = PublicVisibility
-     OR visibility = LoggedUsersVisibility
-     OR (visibility = TeamOnlyVisibility
-         AND (user is admin of owning team
-              OR user has role with QueryAction in owning team))
-else (not authenticated):
-    show datasets where:
-        visibility = PublicVisibility
-#+end_src
+The complete read rules — for the three visibility levels, for team files, and for root-team admins — are in =access.org=, together with the table of cases the tests check. This document only names the levels.
 
 * User visibility
 

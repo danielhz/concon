@@ -115,19 +115,6 @@ File operations are controlled by three actions:
 | =mlipe:FileWriteAction= | Upload files and edit metadata              |
 | =mlipe:FileDeleteAction= | Delete files                               |
 
-** Default permissions by team role
+Who may *read* a team's files (the file list, the download, the metadata page, the catalog's =_query= endpoint and the file lists of team pages) is stated in =access.org=, the one document for the read rules; in short, members and admins of the team or of a team above it, and holders of a role permitting =mlipe:FileReadAction= in one of these teams — but not every user just because every user is a member of the root team. The catalog's =_query= endpoint has the same limits as a dataset's =_sparql=.
 
-| Role         | FileRead | FileWrite | FileDelete |
-|--------------+----------+-----------+------------|
-| Team admin   | Yes      | Yes       | Yes        |
-| Team member  | Yes      | Yes       | No         |
-| Role-granted | Per action granted via =mlipe:permitsAction= |
-
-** Permission monotonicity
-
-Permissions are monotonic: access to a team's files implies access to all
-sub-team files.  If a user can read files in team =materials=, they can
-also read files in team =materials/atomistic=.  Sub-teams cannot restrict
-permissions granted by a parent team.
-
-This follows the same inheritance model described in =team-hierarchy.org=.
+Write and delete follow the same inheritance model (a permission in a team also holds in its sub-teams, see =team-hierarchy.org=): team admins may write and delete, team members may write, and roles grant the actions they permit.

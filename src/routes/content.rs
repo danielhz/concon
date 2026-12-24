@@ -2,7 +2,10 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Router, routing::get};
+use oxigraph::store::Store;
 use tower_cookies::Cookies;
+
+use crate::access::{self, DatasetRead, Principal, TeamFiles};
 
 use super::entity;
 use super::files;
@@ -46,17 +49,17 @@ impl NoteForm {
     }
 }
 
-/// Dispatch a note form POSTed to a resource view (`subject_iri`): add a note
-/// (Epic H), or edit/delete one of the session user's notes (issue #2).
-/// `username` is the session user: both POST routes require a login before
-/// dispatch (an anonymous caller is redirected or answered 401 in
-/// [`content_post`]), so it is always `Some` here — the `None` arms are
-/// defensive. `reply` is the redirect for a plain form POST, or the in-place fragment
+/// Dispatch a note form POSTed to a resource view (`subject_iri`) of the
+/// granted dataset `store`: add a note (Epic H), or edit/delete one of the
+/// session user's notes (issue #2). `username` is the session user: both
+/// POST routes require a login before dispatch (an anonymous caller is
+/// redirected or answered 401 in [`content_post`]), so it is always `Some`
+/// here — the `None` arms are defensive. `reply` is the redirect for a plain form POST, or the in-place fragment
 /// when the request carries `X-Concon-Fragment: note` (issue #9) — same
 /// authorization, limits and error statuses either way.
 async fn note_form_post(
     state: &AppState,
-    qualified: &str,
+    store: &Store,
     url_prefix: &str,
     subject_iri: &str,
     username: Option<&str>,
@@ -73,7 +76,7 @@ async fn note_form_post(
             };
             return entity::add_annotation_iri(
                 state,
-                qualified,
+                store,
                 url_prefix,
                 subject_iri,
                 username,
@@ -90,7 +93,7 @@ async fn note_form_post(
     };
     entity::mutate_annotation(
         state,
-        qualified,
+        store,
         url_prefix,
         subject_iri,
         username,
@@ -284,6 +287,12 @@ pub fn parse_path(path: &str) -> ParsedPath {
     ParsedPath::TeamPage { team_segments }
 }
 
+/// Whether the principal is an anonymous visitor — a page answers them with
+/// the login page (whatever it is they asked for).
+fn login_redirect() -> Response {
+    axum::response::Redirect::to("/_login").into_response()
+}
+
 async fn content_get(
     State(state): State<AppState>,
     Path(path): Path<String>,
@@ -308,74 +317,31 @@ async fn content_get(
     });
     let page: u32 = page_param.unwrap_or(1);
 
-    // Require login for UI pages (team pages, dataset query UI, file browsing).
-    // SPARQL endpoints remain accessible for programmatic access.
-    let needs_login = match &parsed {
-        ParsedPath::TeamPage { .. } => true,
-        ParsedPath::DatasetView { view, .. } => {
-            // Public read endpoints: the SPARQL endpoint, entity dereferencing,
-            // the YASGUI editor (`_query` — read-only for anonymous; the write
-            // controls are gated on `username` in the template and `_update` is
-            // server-side authorized), and the ontology-document base view
-            // (`None`). The Public-read gate below still 404s a non-Public
-            // dataset for anonymous; the base view's editor fallback re-checks
-            // login inside the handler.
-            !matches!(
-                view.as_deref(),
-                Some("_sparql")
-                    | Some("_mcp")
-                    | Some("_query")
-                    | Some("_entity")
-                    | Some("_view")
-                    | None
-            )
-        }
-        ParsedPath::FileCatalog { view, .. } => view.as_deref() != Some("_query"),
-        ParsedPath::FileItem { .. } => true,
-        ParsedPath::NewTeam { .. } => true,
+    // Who is asking: session cookie, HTTP Basic (wrong credentials are 401),
+    // or anonymous. Every read below is decided by `access` for this
+    // principal; a refused read answers like a missing object (issue #17).
+    let principal = match Principal::from_request(&state, &headers, &cookies) {
+        Ok(p) => p,
+        Err(r) => return r,
     };
-
-    let session = web::get_username(&cookies, &state);
-
-    // A non-root team that owns at least one Public dataset is a public landing
-    // page: let anonymous visitors view it (team_page renders only public
-    // content for them — no private datasets, sub-teams, members, or files).
-    let anon_public_team = session.is_none()
-        && matches!(&parsed, ParsedPath::TeamPage { team_segments } if !team_segments.is_empty())
-        && team_has_public_dataset(&state, &parsed.team_path());
-
-    if needs_login && session.is_none() && !anon_public_team {
-        return axum::response::Redirect::to("/_login").into_response();
-    }
-
-    // Minimal Public-read gate (the cheap half of Epic B4): anonymous access
-    // to a dataset's public-read views (`_sparql`, `_entity`, the base view)
-    // is allowed only when the dataset is Public. Any anonymous DatasetView
-    // reaching this point is a public-read view — the non-public views above
-    // already required login — so a non-Public dataset is 404 to anonymous
-    // (don't reveal its existence). Full team/role visibility is later B4.
-    let anon_dataset = session.is_none() && matches!(&parsed, ParsedPath::DatasetView { .. });
-    if anon_dataset
-        && !crate::auth::is_dataset_public(
-            &state.store_manager.system,
-            &parsed.qualified_dataset_name().unwrap(),
-        )
-    {
-        return (StatusCode::NOT_FOUND, "Not found").into_response();
-    }
+    let logged_in = principal.is_logged_in();
 
     match &parsed {
         ParsedPath::TeamPage { team_segments } => {
-            // Backward compatibility: if a single segment matches an existing
-            // root-team dataset, show the dataset query page
+            // Backward compatibility: a single segment naming a readable
+            // root-team dataset shows its query page (a login is needed for
+            // the editor, as for the base view's editor fallback).
             if team_segments.len() == 1 {
                 let legacy_name = format!("root/{}", team_segments[0]);
-                if state.store_manager.get_dataset(&legacy_name).is_some() {
+                if let Ok(dataset) = access::read_dataset(&state, &principal, &legacy_name) {
+                    if !logged_in {
+                        return login_redirect();
+                    }
                     return match web::dataset_query(
                         &state,
-                        &legacy_name,
+                        &principal,
+                        &dataset,
                         &team_segments.join("/"),
-                        &cookies,
                         None,
                     )
                     .await
@@ -385,7 +351,17 @@ async fn content_get(
                     };
                 }
             }
-            match web::team_page(&state, team_segments, &cookies, page).await {
+            // A non-root team that owns at least one Public dataset is a public
+            // landing page: let anonymous visitors view it (team_page renders
+            // only public content for them — no private datasets, sub-teams,
+            // members, or files). Any other team page needs a login, whether
+            // or not the team exists.
+            if !logged_in
+                && (team_segments.is_empty() || !team_has_public_dataset(&state, &parsed.team_path()))
+            {
+                return login_redirect();
+            }
+            match web::team_page(&state, &principal, team_segments, page).await {
                 Ok(html) => html.into_response(),
                 Err(e) => e.into_response(),
             }
@@ -394,37 +370,42 @@ async fn content_get(
             view, view_arg, ..
         } => {
             let qualified = parsed.qualified_dataset_name().unwrap();
+            // The one read gate for every dataset view: a dataset the
+            // principal may not read, or that does not exist, is 404.
+            let Ok(dataset) = access::read_dataset(&state, &principal, &qualified) else {
+                return access::not_found();
+            };
+            let store = dataset.store();
+            let url_prefix = build_dataset_url_prefix(&parsed);
             match view.as_deref() {
                 Some("_sparql") => {
                     let sp = sparql::SparqlQueryParams {
                         query: params.query.clone(),
                     };
-                    match sparql::sparql_query_get(&state, &qualified, &sp, &headers).await {
+                    match sparql::sparql_query_get(store, sparql::Scope::Union, &sp, &headers)
+                        .await
+                    {
                         Ok(resp) => resp.into_response(),
                         Err(e) => e.into_response(),
                     }
                 }
                 // MCP is POST-only (JSON-RPC); a GET declines the (absent) event
-                // stream. The public-read gate above already 404'd private
-                // datasets for anonymous callers, so this leaks nothing.
+                // stream. The read gate above already 404'd what the caller
+                // may not read, so this leaks nothing.
                 Some("_mcp") => mcp::handle_get(),
                 // Generic resource view for an arbitrary IRI (Epic G). Entities
-                // keep the short `_entity/{id}` form above; this handles local
+                // keep the short `_entity/{id}` form below; this handles local
                 // terms and external domain-vocab terms addressed by full IRI.
                 Some("_view") => match params.iri.as_deref() {
                     Some(iri) if !iri.is_empty() => {
-                        let url_prefix = build_dataset_url_prefix(&parsed);
-                        let session = web::get_username(&cookies, &state);
-                        let is_admin = web::is_root_admin(&session, &state);
-                        let username = session.map(|s| s.username);
                         entity::serve_resource(
                             &state,
-                            &qualified,
+                            store,
                             &url_prefix,
                             iri,
                             &headers,
-                            username,
-                            is_admin,
+                            principal.username().map(str::to_string),
+                            principal.is_root_admin(&state.store_manager.system),
                             page_param,
                         )
                         .await
@@ -436,18 +417,14 @@ async fn content_get(
                 },
                 Some("_entity") => match view_arg.as_deref() {
                     Some(id) => {
-                        let url_prefix = build_dataset_url_prefix(&parsed);
-                        let session = web::get_username(&cookies, &state);
-                        let is_admin = web::is_root_admin(&session, &state);
-                        let username = session.map(|s| s.username);
                         entity::serve_entity(
                             &state,
-                            &qualified,
+                            store,
                             &url_prefix,
                             id,
                             &headers,
-                            username,
-                            is_admin,
+                            principal.username().map(str::to_string),
+                            principal.is_root_admin(&state.store_manager.system),
                             page_param,
                         )
                         .await
@@ -455,13 +432,12 @@ async fn content_get(
                     None => (StatusCode::NOT_FOUND, "Missing entity id".to_string()).into_response(),
                 },
                 Some("_query") => {
-                    let url_prefix = build_dataset_url_prefix(&parsed);
                     // B1: a `?query=` deep link pre-fills the YASGUI editor.
                     match web::dataset_query(
                         &state,
-                        &qualified,
+                        &principal,
+                        &dataset,
                         &url_prefix,
-                        &cookies,
                         params.query.as_deref(),
                     )
                     .await
@@ -471,27 +447,26 @@ async fn content_get(
                     }
                 }
                 None => {
-                    let url_prefix = build_dataset_url_prefix(&parsed);
                     match view_arg.as_deref() {
                         // Companion asset of the served document (e.g. stylesheet).
-                        Some(asset) => ontology::serve_doc_asset(&state, &qualified, asset),
+                        Some(asset) => ontology::serve_doc_asset(&state, &dataset, asset),
                         None => {
                             // Content negotiation at the base URL.
                             let fmt = entity::negotiate_format(&headers);
                             if entity::rdf_format_for(fmt).is_some() {
-                                ontology::dump_ontology_rdf(&state, &qualified, fmt)
-                            } else if state.store_manager.has_doc(&qualified) {
-                                ontology::serve_doc(&state, &qualified, &url_prefix)
-                            } else if web::get_username(&cookies, &state).is_none() {
+                                ontology::dump_ontology_rdf(store, fmt)
+                            } else if dataset.has_doc(&state) {
+                                ontology::serve_doc(&state, &dataset, &url_prefix)
+                            } else if !logged_in {
                                 // No document: fall back to the editor, which is
                                 // not public.
-                                axum::response::Redirect::to("/_login").into_response()
+                                login_redirect()
                             } else {
                                 match web::dataset_query(
                                     &state,
-                                    &qualified,
+                                    &principal,
+                                    &dataset,
                                     &url_prefix,
-                                    &cookies,
                                     None,
                                 )
                                 .await
@@ -509,23 +484,32 @@ async fn content_get(
                 )
                     .into_response(),
                 Some("_shacl/_query") => {
-                    let shacl_store = state.store_manager.get_or_create_shacl_store(&qualified);
-                    match shacl_store {
-                        Ok(store) => {
-                            let sp = sparql::SparqlQueryParams {
-                                query: params.query.clone(),
-                            };
-                            match sparql::sparql_query_get_on_store(&store, &sp, &headers).await {
-                                Ok(resp) => resp.into_response(),
-                                Err(e) => e.into_response(),
-                            }
-                        }
-                        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+                    // Reading never creates the SHACL store: a dataset without
+                    // one answers as an empty store.
+                    let shacl_store = match shacl_store_for_read(&state, &dataset) {
+                        Ok(s) => s,
+                        Err(r) => return r,
+                    };
+                    let sp = sparql::SparqlQueryParams {
+                        query: params.query.clone(),
+                    };
+                    match sparql::sparql_query_get(
+                        &shacl_store,
+                        sparql::Scope::Default,
+                        &sp,
+                        &headers,
+                    )
+                    .await
+                    {
+                        Ok(resp) => resp.into_response(),
+                        Err(e) => e.into_response(),
                     }
                 }
                 Some("_entities") => {
-                    let url_prefix = build_dataset_url_prefix(&parsed);
-                    match web::entity_editor(&state, &qualified, &url_prefix, &cookies).await {
+                    if !logged_in {
+                        return login_redirect();
+                    }
+                    match web::entity_editor(&state, &principal, &dataset, &url_prefix).await {
                         Ok(html) => html.into_response(),
                         Err(e) => e.into_response(),
                     }
@@ -543,21 +527,25 @@ async fn content_get(
             let team_url_prefix = build_team_url_prefix(team_segments);
             match view.as_deref() {
                 Some("_query") => {
-                    // SPARQL query on file catalog
-                    let catalog = state.store_manager.get_file_catalog(&team_path);
-                    match catalog {
-                        Some(store) => {
-                            let sp = sparql::SparqlQueryParams {
-                                query: params.query.clone(),
-                            };
-                            match sparql::sparql_query_get_on_store(&store, &sp, &headers).await {
-                                Ok(resp) => resp.into_response(),
-                                Err(e) => e.into_response(),
-                            }
-                        }
-                        None => {
-                            (StatusCode::NOT_FOUND, "No file catalog for this team").into_response()
-                        }
+                    // SPARQL query on the file catalog (programmatic: a team the
+                    // caller may not read, or none, is 404). A team without a
+                    // catalog yet answers as an empty one.
+                    let Ok(files) = access::read_team_files(&state, &principal, &team_path)
+                    else {
+                        return access::not_found();
+                    };
+                    let catalog = match catalog_for_read(&files) {
+                        Ok(c) => c,
+                        Err(r) => return r,
+                    };
+                    let sp = sparql::SparqlQueryParams {
+                        query: params.query.clone(),
+                    };
+                    match sparql::sparql_query_get(&catalog, sparql::Scope::Default, &sp, &headers)
+                        .await
+                    {
+                        Ok(resp) => resp.into_response(),
+                        Err(e) => e.into_response(),
                     }
                 }
                 Some("_upload") => (
@@ -566,8 +554,16 @@ async fn content_get(
                 )
                     .into_response(),
                 None => {
-                    match files::files_browse(&state, &team_path, &team_url_prefix, &cookies).await
-                    {
+                    // The file browser is a page: anonymous visitors go to the
+                    // login page whether or not the team exists.
+                    if !logged_in {
+                        return login_redirect();
+                    }
+                    let Ok(files) = access::read_team_files(&state, &principal, &team_path)
+                    else {
+                        return access::not_found();
+                    };
+                    match files::files_browse(&state, &principal, &files, &team_url_prefix).await {
                         Ok(html) => html.into_response(),
                         Err(e) => e.into_response(),
                     }
@@ -587,9 +583,24 @@ async fn content_get(
             let team_path = team_path_str(team_segments);
             let team_url_prefix = build_team_url_prefix(team_segments);
             match action.as_deref() {
-                None => files::file_download(&state, &team_path, file_id).await,
+                // The download is programmatic (HTTP Basic works): refused or
+                // missing is 404.
+                None => {
+                    let Ok(files) = access::read_team_files(&state, &principal, &team_path)
+                    else {
+                        return access::not_found();
+                    };
+                    files::file_download(&state, &files, file_id).await
+                }
                 Some("_view") => {
-                    match files::file_view(&state, &team_path, &team_url_prefix, file_id, &cookies)
+                    if !logged_in {
+                        return login_redirect();
+                    }
+                    let Ok(files) = access::read_team_files(&state, &principal, &team_path)
+                    else {
+                        return access::not_found();
+                    };
+                    match files::file_view(&state, &principal, &files, &team_url_prefix, file_id)
                         .await
                     {
                         Ok(html) => html.into_response(),
@@ -597,12 +608,27 @@ async fn content_get(
                     }
                 }
                 Some("_edit") => {
+                    if !logged_in {
+                        return login_redirect();
+                    }
+                    let files = match access::write_team_files(
+                        &state,
+                        &principal,
+                        &team_path,
+                        access::Action::Write,
+                    ) {
+                        Ok(f) => f,
+                        Err(access::Refused::Forbidden) => {
+                            return (StatusCode::FORBIDDEN, "Not authorized").into_response();
+                        }
+                        Err(_) => return access::not_found(),
+                    };
                     match files::file_edit_form(
                         &state,
-                        &team_path,
+                        &principal,
+                        &files,
                         &team_url_prefix,
                         file_id,
-                        &cookies,
                     )
                     .await
                     {
@@ -630,6 +656,30 @@ async fn content_get(
     }
 }
 
+/// The SHACL store of a granted dataset for a read: its own if it has one,
+/// otherwise an empty in-memory store (reading never creates one on disk).
+#[allow(clippy::result_large_err)] // the `Err` is the ready 500
+fn shacl_store_for_read(state: &AppState, dataset: &DatasetRead) -> Result<Store, Response> {
+    match dataset.shacl_store(state) {
+        Some(s) => Ok(s),
+        None => Store::new().map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+        }),
+    }
+}
+
+/// The catalog of a granted team for a read: its own if a file was ever
+/// uploaded, otherwise an empty in-memory store.
+#[allow(clippy::result_large_err)] // the `Err` is the ready 500
+fn catalog_for_read(files: &TeamFiles) -> Result<Store, Response> {
+    match files.catalog() {
+        Some(c) => Ok(c.clone()),
+        None => Store::new().map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+        }),
+    }
+}
+
 async fn content_post(
     State(state): State<AppState>,
     Path(path): Path<String>,
@@ -640,198 +690,174 @@ async fn content_post(
 ) -> Response {
     let parsed = parse_path(&path);
 
-    // SPARQL endpoints reach the handler without a login redirect; write views
-    // (`_update`, `_shacl/_update`, `_graph`) enforce write auth inside the
-    // handler (session or HTTP Basic), so they are exempt from the redirect too.
-    let needs_login = match &parsed {
-        ParsedPath::DatasetView { view, .. } => !matches!(
-            view.as_deref(),
-            Some("_sparql")
-                | Some("_mcp")
-                | Some("_update")
-                | Some("_graph")
-                | Some("_recompute")
-                | Some("_shacl/_query")
-                | Some("_shacl/_update")
-        ),
-        _ => true,
+    let principal = match Principal::from_request(&state, &headers, &cookies) {
+        Ok(p) => p,
+        Err(r) => return r,
     };
-
-    let session = web::get_username(&cookies, &state);
-
+    let logged_in = principal.is_logged_in();
     let note_reply = entity::NoteReply::from_headers(&headers);
-
-    if needs_login && session.is_none() {
-        // Issue #2: an anonymous edit/delete of a discussion note is an
-        // unauthorized state change, answered 401 (the add-note form keeps
-        // the login redirect — a visitor can still log in and post). Issue
-        // #9: a background note request (any action) gets 401 too — its
-        // session has expired, and following a redirect to the login page
-        // would be useless to the script, which shows the message instead.
-        let note_view = matches!(&parsed, ParsedPath::DatasetView { view, .. }
-            if matches!(view.as_deref(), Some("_entity") | Some("_view")));
-        let note_mutation =
-            note_view && NoteForm::parse(&String::from_utf8_lossy(&body)).is_mutation();
-        if note_view && note_reply == entity::NoteReply::Fragment {
-            return (
-                StatusCode::UNAUTHORIZED,
-                "Your session has expired: log in again, then resend the note",
-            )
-                .into_response();
-        }
-        if note_mutation {
-            return (StatusCode::UNAUTHORIZED, "Log in to edit or delete notes").into_response();
-        }
-        return axum::response::Redirect::to("/_login").into_response();
-    }
-
-    // Minimal Public-read gate for the read-via-POST endpoints: anonymous
-    // `_sparql` and `_mcp` POST is allowed only on Public datasets (both are
-    // read-only query surfaces). Write views enforce their own write auth (see
-    // `ingest::authorize_write`) in the handler.
-    let anon_sparql_post = session.is_none()
-        && matches!(&parsed, ParsedPath::DatasetView { view, .. }
-            if matches!(view.as_deref(), Some("_sparql") | Some("_mcp")));
-    if anon_sparql_post
-        && !crate::auth::is_dataset_public(
-            &state.store_manager.system,
-            &parsed.qualified_dataset_name().unwrap(),
-        )
-    {
-        return (StatusCode::NOT_FOUND, "Not found").into_response();
-    }
 
     match &parsed {
         ParsedPath::DatasetView { view, view_arg, .. } => {
             let qualified = parsed.qualified_dataset_name().unwrap();
             let body_str = String::from_utf8_lossy(&body).to_string();
+            let url_prefix = build_dataset_url_prefix(&parsed);
             match view.as_deref() {
                 // Epic H: the note form of an entity view — add a note, or
-                // edit/delete one (issue #2). `_entity` is not in the POST
-                // write-exempt list, so `needs_login` above already redirected
-                // (add) or 401'd (edit/delete) anonymous callers — a session
-                // here is the note's author.
-                Some("_entity") => {
-                    let Some(id) = view_arg.as_deref() else {
-                        return (StatusCode::NOT_FOUND, "Missing entity id".to_string())
-                            .into_response();
+                // edit/delete one (issue #2). Adding a note needs a login and
+                // the read permission on the dataset (issue #17): a dataset
+                // the caller may not read is 404 before any login handling,
+                // so a refused and a missing dataset answer the same.
+                Some("_entity") | Some("_view") => {
+                    let Ok(dataset) = access::read_dataset(&state, &principal, &qualified) else {
+                        return access::not_found();
                     };
-                    let url_prefix = build_dataset_url_prefix(&parsed);
-                    let username = session.as_ref().map(|s| s.username.as_str());
+                    let subject_iri = match view.as_deref() {
+                        Some("_entity") => match view_arg.as_deref() {
+                            Some(id) => entity::entity_iri(id),
+                            None => {
+                                return (StatusCode::NOT_FOUND, "Missing entity id".to_string())
+                                    .into_response();
+                            }
+                        },
+                        _ => match gparams.iri.as_deref().filter(|s| !s.is_empty()) {
+                            Some(iri) => iri.to_string(),
+                            None => {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    "Missing ?iri= parameter".to_string(),
+                                )
+                                    .into_response();
+                            }
+                        },
+                    };
+                    if !logged_in {
+                        // Issue #2: an anonymous edit/delete of a discussion
+                        // note is an unauthorized state change, answered 401
+                        // (the add-note form keeps the login redirect — a
+                        // visitor can still log in and post). Issue #9: a
+                        // background note request (any action) gets 401 too —
+                        // its session has expired, and following a redirect to
+                        // the login page would be useless to the script, which
+                        // shows the message instead.
+                        if note_reply == entity::NoteReply::Fragment {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                "Your session has expired: log in again, then resend the note",
+                            )
+                                .into_response();
+                        }
+                        if NoteForm::parse(&body_str).is_mutation() {
+                            return (StatusCode::UNAUTHORIZED, "Log in to edit or delete notes")
+                                .into_response();
+                        }
+                        return login_redirect();
+                    }
                     note_form_post(
                         &state,
-                        &qualified,
+                        dataset.store(),
                         &url_prefix,
-                        &entity::entity_iri(id),
-                        username,
-                        &body_str,
-                        note_reply,
-                    )
-                    .await
-                }
-                // Epic H (generalised): the same note form on an arbitrary
-                // resource addressed by full IRI; same login handling as
-                // `_entity`.
-                Some("_view") => {
-                    let Some(iri) = gparams.iri.as_deref().filter(|s| !s.is_empty()) else {
-                        return (StatusCode::BAD_REQUEST, "Missing ?iri= parameter".to_string())
-                            .into_response();
-                    };
-                    let url_prefix = build_dataset_url_prefix(&parsed);
-                    let username = session.as_ref().map(|s| s.username.as_str());
-                    note_form_post(
-                        &state,
-                        &qualified,
-                        &url_prefix,
-                        iri,
-                        username,
+                        &subject_iri,
+                        principal.username(),
                         &body_str,
                         note_reply,
                     )
                     .await
                 }
                 Some("_sparql") | Some("_query") => {
-                    match sparql::sparql_query_post(&state, &qualified, &headers, &body_str).await {
+                    let Ok(dataset) = access::read_dataset(&state, &principal, &qualified) else {
+                        return access::not_found();
+                    };
+                    match sparql::sparql_query_post(
+                        dataset.store(),
+                        sparql::Scope::Union,
+                        &headers,
+                        &body_str,
+                    )
+                    .await
+                    {
                         Ok(resp) => resp.into_response(),
                         Err(e) => e.into_response(),
                     }
                 }
-                // MCP JSON-RPC. Visibility already enforced above (anon → public
-                // datasets only); the endpoint is read-only and capped.
-                Some("_mcp") => mcp::handle(&state, &qualified, &body_str),
-                Some("_update") => {
-                    if let Err(r) =
-                        ingest::authorize_write(&state, &headers, &cookies, &qualified)
+                // MCP JSON-RPC: read-only and capped, on the granted store.
+                Some("_mcp") => {
+                    let Ok(dataset) = access::read_dataset(&state, &principal, &qualified) else {
+                        return access::not_found();
+                    };
+                    mcp::handle(dataset.store(), &body_str)
+                }
+                Some("_shacl/_query") => {
+                    let Ok(dataset) = access::read_dataset(&state, &principal, &qualified) else {
+                        return access::not_found();
+                    };
+                    let shacl_store = match shacl_store_for_read(&state, &dataset) {
+                        Ok(s) => s,
+                        Err(r) => return r,
+                    };
+                    match sparql::sparql_query_post(
+                        &shacl_store,
+                        sparql::Scope::Default,
+                        &headers,
+                        &body_str,
+                    )
+                    .await
                     {
-                        return r;
+                        Ok(resp) => resp.into_response(),
+                        Err(e) => e.into_response(),
                     }
-                    match sparql::sparql_update_post(&state, &qualified, &headers, &body_str).await
+                }
+                // Write views: write authorization (ingest token, session or
+                // HTTP Basic with write permission) decided by `access`; the
+                // answers stay 401 / 403 / 404.
+                Some("_update") => {
+                    let dataset = match ingest::authorize_write(&state, &headers, &cookies, &qualified)
                     {
+                        Ok(d) => d,
+                        Err(r) => return r,
+                    };
+                    match sparql::sparql_update_post(dataset.store(), &headers, &body_str).await {
                         Ok(status) => {
                             // Keep the derived graph coherent after an update that
                             // may have touched a source graph (or written
                             // `computed` directly — such writes are not durable;
                             // the rebuild erases them). Epic M2.
-                            ingest::recompute_after_update(&state, &qualified);
+                            ingest::recompute_after_update(&dataset);
                             status.into_response()
                         }
                         Err(e) => e.into_response(),
                     }
                 }
                 Some("_graph") => {
-                    if let Err(r) =
-                        ingest::authorize_write(&state, &headers, &cookies, &qualified)
+                    let dataset = match ingest::authorize_write(&state, &headers, &cookies, &qualified)
                     {
-                        return r;
-                    }
+                        Ok(d) => d,
+                        Err(r) => return r,
+                    };
                     let mode =
                         match ingest::recompute_mode(gparams.recompute.as_deref(), &headers) {
                             Ok(m) => m,
                             Err(r) => return r,
                         };
-                    ingest::post_graph(
-                        &state,
-                        &qualified,
-                        gparams.graph.as_deref(),
-                        &headers,
-                        &body,
-                        mode,
-                    )
+                    ingest::post_graph(&dataset, gparams.graph.as_deref(), &headers, &body, mode)
                 }
                 Some("_recompute") => {
-                    if let Err(r) =
-                        ingest::authorize_write(&state, &headers, &cookies, &qualified)
+                    let dataset = match ingest::authorize_write(&state, &headers, &cookies, &qualified)
                     {
-                        return r;
-                    }
-                    ingest::recompute_graph(&state, &qualified)
-                }
-                Some("_shacl/_query") => {
-                    let shacl_store = state.store_manager.get_or_create_shacl_store(&qualified);
-                    match shacl_store {
-                        Ok(store) => {
-                            match sparql::sparql_query_post_on_store(&store, &headers, &body_str)
-                                .await
-                            {
-                                Ok(resp) => resp.into_response(),
-                                Err(e) => e.into_response(),
-                            }
-                        }
-                        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
-                    }
+                        Ok(d) => d,
+                        Err(r) => return r,
+                    };
+                    ingest::recompute_graph(&dataset)
                 }
                 Some("_shacl/_update") => {
-                    if let Err(r) =
-                        ingest::authorize_write(&state, &headers, &cookies, &qualified)
+                    let dataset = match ingest::authorize_write(&state, &headers, &cookies, &qualified)
                     {
-                        return r;
-                    }
-                    let shacl_store = state.store_manager.get_or_create_shacl_store(&qualified);
-                    match shacl_store {
+                        Ok(d) => d,
+                        Err(r) => return r,
+                    };
+                    match dataset.shacl_store_or_create(&state) {
                         Ok(store) => {
-                            match sparql::sparql_update_post_on_store(&store, &headers, &body_str)
-                                .await
-                            {
+                            match sparql::sparql_update_post(&store, &headers, &body_str).await {
                                 Ok(status) => status.into_response(),
                                 Err(e) => e.into_response(),
                             }
@@ -839,11 +865,18 @@ async fn content_post(
                         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
                     }
                 }
-                _ => (
-                    StatusCode::METHOD_NOT_ALLOWED,
-                    "POST not supported for this dataset view".to_string(),
-                )
-                    .into_response(),
+                _ => {
+                    // No such POST view: a login is still asked first, as for
+                    // any page, so the answer does not depend on the dataset.
+                    if !logged_in {
+                        return login_redirect();
+                    }
+                    (
+                        StatusCode::METHOD_NOT_ALLOWED,
+                        "POST not supported for this dataset view".to_string(),
+                    )
+                        .into_response()
+                }
             }
         }
         ParsedPath::FileCatalog {
@@ -854,21 +887,27 @@ async fn content_post(
             let body_str = String::from_utf8_lossy(&body).to_string();
             match view.as_deref() {
                 Some("_query") => {
-                    let catalog = state.store_manager.get_file_catalog(&team_path);
-                    match catalog {
-                        Some(store) => {
-                            match sparql::sparql_query_post_on_store(&store, &headers, &body_str)
-                                .await
-                            {
-                                Ok(resp) => resp.into_response(),
-                                Err(e) => e.into_response(),
-                            }
-                        }
-                        None => {
-                            (StatusCode::NOT_FOUND, "No file catalog for this team").into_response()
-                        }
+                    let Ok(files) = access::read_team_files(&state, &principal, &team_path)
+                    else {
+                        return access::not_found();
+                    };
+                    let catalog = match catalog_for_read(&files) {
+                        Ok(c) => c,
+                        Err(r) => return r,
+                    };
+                    match sparql::sparql_query_post(
+                        &catalog,
+                        sparql::Scope::Default,
+                        &headers,
+                        &body_str,
+                    )
+                    .await
+                    {
+                        Ok(resp) => resp.into_response(),
+                        Err(e) => e.into_response(),
                     }
                 }
+                _ if !logged_in => login_redirect(),
                 Some("_upload") => (
                     StatusCode::BAD_REQUEST,
                     "Use the file upload form".to_string(),
@@ -886,35 +925,50 @@ async fn content_post(
             file_id,
             action,
         } => {
+            if !logged_in {
+                return login_redirect();
+            }
             let team_path = team_path_str(team_segments);
             let team_url_prefix = build_team_url_prefix(team_segments);
-            match action.as_deref() {
-                Some("_edit") => {
-                    let body_str = String::from_utf8_lossy(&body).to_string();
-                    let form: files::FileEditForm =
-                        serde_urlencoded::from_str(&body_str).unwrap_or_default();
-                    files::file_edit_submit(
-                        &state,
-                        &team_path,
-                        &team_url_prefix,
-                        file_id,
-                        &cookies,
-                        form,
+            let write_action = match action.as_deref() {
+                Some("_edit") => access::Action::Write,
+                Some("_delete") => access::Action::Delete,
+                _ => {
+                    return (
+                        StatusCode::METHOD_NOT_ALLOWED,
+                        "POST not supported for this file path".to_string(),
                     )
-                    .await
+                        .into_response();
                 }
-                Some("_delete") => {
-                    files::file_delete(&state, &team_path, &team_url_prefix, file_id, &cookies)
-                        .await
+            };
+            // A read refusal is a 404 (like an unknown team); then the write
+            // rule for the action.
+            let files = match access::write_team_files(&state, &principal, &team_path, write_action)
+            {
+                Ok(f) => f,
+                Err(access::Refused::Forbidden) => {
+                    let msg = if write_action == access::Action::Delete {
+                        "Not authorized to delete files"
+                    } else {
+                        "Not authorized"
+                    };
+                    return (StatusCode::FORBIDDEN, msg).into_response();
                 }
-                _ => (
-                    StatusCode::METHOD_NOT_ALLOWED,
-                    "POST not supported for this file path".to_string(),
-                )
-                    .into_response(),
+                Err(_) => return access::not_found(),
+            };
+            if write_action == access::Action::Write {
+                let body_str = String::from_utf8_lossy(&body).to_string();
+                let form: files::FileEditForm =
+                    serde_urlencoded::from_str(&body_str).unwrap_or_default();
+                files::file_edit_submit(&files, &team_url_prefix, file_id, form).await
+            } else {
+                files::file_delete(&state, &files, &team_url_prefix, file_id).await
             }
         }
         ParsedPath::NewTeam { team_segments } => {
+            if !logged_in {
+                return login_redirect();
+            }
             let body_str = String::from_utf8_lossy(&body).to_string();
             let form: web::CreateTeamForm =
                 serde_urlencoded::from_str(&body_str).unwrap_or(web::CreateTeamForm {
@@ -922,11 +976,16 @@ async fn content_post(
                 });
             web::create_team(&state, team_segments, &cookies, form).await
         }
-        _ => (
-            StatusCode::METHOD_NOT_ALLOWED,
-            "POST not supported for this path".to_string(),
-        )
-            .into_response(),
+        ParsedPath::TeamPage { .. } => {
+            if !logged_in {
+                return login_redirect();
+            }
+            (
+                StatusCode::METHOD_NOT_ALLOWED,
+                "POST not supported for this path".to_string(),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -947,27 +1006,22 @@ async fn content_put(
     let qualified = parsed.qualified_dataset_name().unwrap();
     match view.as_deref() {
         Some("_graph") => {
-            if let Err(r) = ingest::authorize_write(&state, &headers, &cookies, &qualified) {
-                return r;
-            }
+            let dataset = match ingest::authorize_write(&state, &headers, &cookies, &qualified) {
+                Ok(d) => d,
+                Err(r) => return r,
+            };
             let mode = match ingest::recompute_mode(gparams.recompute.as_deref(), &headers) {
                 Ok(m) => m,
                 Err(r) => return r,
             };
-            ingest::put_graph(
-                &state,
-                &qualified,
-                gparams.graph.as_deref(),
-                &headers,
-                &body,
-                mode,
-            )
+            ingest::put_graph(&dataset, gparams.graph.as_deref(), &headers, &body, mode)
         }
         Some("_doc") => {
-            if let Err(r) = ingest::authorize_write(&state, &headers, &cookies, &qualified) {
-                return r;
-            }
-            ingest::put_doc(&state, &qualified, view_arg.as_deref(), &body)
+            let dataset = match ingest::authorize_write(&state, &headers, &cookies, &qualified) {
+                Ok(d) => d,
+                Err(r) => return r,
+            };
+            ingest::put_doc(&state, &dataset, view_arg.as_deref(), &body)
         }
         _ => (StatusCode::METHOD_NOT_ALLOWED, "PUT not supported for this view").into_response(),
     }
@@ -989,14 +1043,15 @@ async fn content_delete(
     let qualified = parsed.qualified_dataset_name().unwrap();
     match view.as_deref() {
         Some("_graph") => {
-            if let Err(r) = ingest::authorize_write(&state, &headers, &cookies, &qualified) {
-                return r;
-            }
+            let dataset = match ingest::authorize_write(&state, &headers, &cookies, &qualified) {
+                Ok(d) => d,
+                Err(r) => return r,
+            };
             let mode = match ingest::recompute_mode(gparams.recompute.as_deref(), &headers) {
                 Ok(m) => m,
                 Err(r) => return r,
             };
-            ingest::delete_graph(&state, &qualified, gparams.graph.as_deref(), mode)
+            ingest::delete_graph(&dataset, gparams.graph.as_deref(), mode)
         }
         _ => {
             (StatusCode::METHOD_NOT_ALLOWED, "DELETE not supported for this view").into_response()
@@ -1004,16 +1059,17 @@ async fn content_delete(
     }
 }
 
-/// Whether the team at `team_path` (e.g. "mlips") owns at least one Public
-/// dataset — i.e. its page is a public landing anonymous visitors may view.
+/// Whether the team at `team_path` (e.g. "mlips") owns at least one dataset
+/// anyone may read — i.e. its page is a public landing anonymous visitors may
+/// view.
 fn team_has_public_dataset(state: &AppState, team_path: &str) -> bool {
     if team_path.is_empty() {
         return false;
     }
     let prefix = format!("{team_path}/");
-    crate::auth::get_public_datasets(&state.store_manager.system)
+    access::readable_datasets(state, &Principal::Anonymous)
         .iter()
-        .any(|d| d.name.starts_with(&prefix))
+        .any(|name| name.starts_with(&prefix))
 }
 
 /// Build team path string: "root" for empty segments, otherwise joined.

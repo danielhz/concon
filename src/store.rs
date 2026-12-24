@@ -74,6 +74,28 @@ pub fn sparql_query_union_timeout<'a>(
     prepared.on_store(store).execute()
 }
 
+/// Like [`sparql_query`] (the stored default graph, no union), but cancelled
+/// after `timeout`. Used for the file-catalog and SHACL query endpoints, which
+/// get the same limits as the dataset endpoint (issue #17).
+pub fn sparql_query_timeout<'a>(
+    store: &'a Store,
+    query: &str,
+    timeout: Duration,
+) -> Result<QueryResults<'a>, QueryEvaluationError> {
+    let token = CancellationToken::new();
+    let timer = token.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(timeout);
+        timer.cancel();
+    });
+    SparqlEvaluator::new()
+        .with_cancellation_token(token)
+        .parse_query(query)
+        .map_err(QueryEvaluationError::from)?
+        .on_store(store)
+        .execute()
+}
+
 /// Execute a SPARQL update on a store using the new SparqlEvaluator API.
 pub fn sparql_update(store: &Store, update: &str) -> Result<(), UpdateEvaluationError> {
     SparqlEvaluator::new()
