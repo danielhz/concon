@@ -266,11 +266,13 @@ A dataset has one of three visibility levels:
   courses or collaborative scenarios).
 - =mlipe:LoggedUsersVisibility= --- visible and readable only by authenticated
   users.
-- =mlipe:TeamOnlyVisibility= --- visible only to members of the team that owns
-  the dataset.
+- =mlipe:TeamOnlyVisibility= --- visible only to users granted access in the
+  owning team or in a team above it (its admins and the holders of a role
+  permitting =mlipe:QueryAction=); membership alone does not grant it.
 
 If a user has neither query nor update permission on a dataset, the dataset is
 invisible to that user (it does not appear in listings or respond to queries).
+The complete read rules for datasets and team files are in =docs/access.org=.
 
 ** A7. SPARQL protocol access
 
@@ -291,7 +293,8 @@ transfer ownership by adding members or moving the dataset to another team.
 
 By default, in every team (including the root team):
 - Non-authenticated users cannot create datasets
-- Users cannot read nor write in the root team
+- Users cannot read nor write in the root team: being a member of the root
+  team, which every user is, grants nothing by itself (see =docs/access.org=)
 - Users can create a team where they become the admin, allowing them to read and
   write within that team
 

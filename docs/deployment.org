@@ -207,7 +207,7 @@ Expected: document and entity pages render; both negotiate Turtle/RDF-XML; the S
 * Security posture
 
 - Run only behind TLS (nginx); bind concon to =127.0.0.1=.
-- Reads: anonymous access is gated to =PublicVisibility= datasets; non-Public is =404= to anonymous. =_sparql= is query-only (no update fallback), runs with a 30 s query timeout, and caps results at 10 000 rows (flagged with the =x-concon-results-truncated= header). CORS allows any origin to *read* (cross-origin YASGUI/WebVOWL) with no credentials; cross-origin writes are not allowed.
+- Reads: every read of a dataset or of a team's files is decided by one function (=access.org=): anonymous access is gated to =PublicVisibility= datasets, logged-in users see what their teams and roles grant, and a refused read is a =404= exactly like a missing object. Programs may use HTTP Basic on the read endpoints. =_sparql= (and the file catalog's =_query=) is query-only (no update fallback), runs with a 30 s query timeout, and caps results at 10 000 rows (flagged with the =x-concon-results-truncated= header). CORS allows any origin to *read* (cross-origin YASGUI/WebVOWL) with no credentials; cross-origin writes are not allowed.
 - Writes (=_graph=, =_doc=, =_update=, =_shacl/_update=) require the write-only =CONCON_INGEST_TOKEN= Bearer token, or a session / HTTP Basic with writer permission (root admin or owning-team admin).
 - File perms: =data/= and =system.ttl= hold the admin password hash (and the system store) — restrict to the service user. Keep =CONCON_INGEST_TOKEN= and =MLIPE_ADMIN_PASS= out of git (untracked drop-in / EnvironmentFile).
 - *Still open (future):* finer per-team write roles and per-dataset-scoped ingest tokens; the current ingest token is a single global write credential.

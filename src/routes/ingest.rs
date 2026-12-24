@@ -10,9 +10,10 @@
 //! - `POST <base>/_recompute`          — rebuild the derived `computed` graph
 //!
 //! Replace-by-named-graph is idempotent (re-running the loader fully replaces a
-//! graph's contents). All writes require authorization: a session cookie (web
-//! UI) or HTTP Basic (the non-interactive loader), and the authenticated user
-//! must be able to write the target dataset (`auth::can_write_dataset`).
+//! graph's contents). All writes require authorization: the ingest token, a
+//! session cookie (web UI) or HTTP Basic (the non-interactive loader), and an
+//! authenticated user must be able to write the target dataset
+//! (`access::write_dataset`, which applies `auth::can_write_dataset`).
 //!
 //! Every successful `_graph` write rebuilds the dataset's derived `computed`
 //! graph before replying (Epic M2), so a single write leaves the dataset
@@ -34,87 +35,27 @@ use oxigraph::model::{GraphName, NamedNode};
 use oxigraph::store::Store;
 use tower_cookies::Cookies;
 
-use super::{ontology, web};
+use super::ontology;
+use crate::access::{self, DatasetWrite, Principal};
 use crate::inference;
 use crate::state::AppState;
 use crate::store::DOC_INDEX_FILE;
 
-/// Constant-time string comparison (length is not secret here; contents are).
-fn ct_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-/// Authorize a write to `dataset_name`. Two credentials are accepted: the
-/// write-only ingest token (`Authorization: Bearer <token>`, used by the
-/// loader); or a session cookie / HTTP Basic, in which case the resolved user
-/// must have write permission on the dataset (`can_write_dataset`). Returns
-/// `Err(response)` (401/403) when not authorized.
+/// Authorize a write to `dataset_name` and hand back the dataset for writing.
+/// The principal comes from the request ([`Principal::from_request`]): the
+/// write-only ingest token (`Authorization: Bearer <token>`), a session cookie
+/// or HTTP Basic; a user must have write permission on the dataset. Returns
+/// `Err(response)` — 401 without a usable credential, 403 without the
+/// permission, 404 for an unknown dataset, in that order.
 pub fn authorize_write(
     state: &AppState,
     headers: &HeaderMap,
     cookies: &Cookies,
     dataset_name: &str,
-) -> Result<(), Response> {
-    let authorization = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok());
-
-    // Write-only ingest token (a deploy secret, not a user account). Valid for
-    // any dataset's write endpoints; it grants no read/UI identity.
-    if let Some(expected) = &state.ingest_token
-        && let Some(tok) =
-            authorization.and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
-        && ct_eq(tok.trim(), expected)
-    {
-        return Ok(());
-    }
-
-    // 2. Session or HTTP Basic → a user identity with per-dataset write check.
-    let Some(user_iri) = authenticate_user(state, headers, cookies) else {
-        return Err(unauthorized_response());
-    };
-
-    if !crate::auth::can_write_dataset(&state.store_manager.system, &user_iri, dataset_name) {
-        return Err(
-            (StatusCode::FORBIDDEN, "No write permission for this dataset").into_response(),
-        );
-    }
-    Ok(())
-}
-
-/// Resolve the request's user identity: a session cookie (web UI) or HTTP
-/// Basic (non-interactive clients). Returns the user IRI as stored in the
-/// system store; `None` when neither credential is present and valid. The
-/// ingest token is *not* an identity — see `authorize_write`.
-pub fn authenticate_user(
-    state: &AppState,
-    headers: &HeaderMap,
-    cookies: &Cookies,
-) -> Option<String> {
-    let authorization = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok());
-    web::get_username(cookies, state)
-        .map(|s| s.user_iri)
-        .or_else(|| crate::auth::authenticate_basic(&state.store_manager.system, authorization))
-}
-
-/// The 401 sent when a privileged endpoint gets no usable credential.
-pub fn unauthorized_response() -> Response {
-    (
-        StatusCode::UNAUTHORIZED,
-        [(header::WWW_AUTHENTICATE, "Basic realm=\"concon ingest\"")],
-        "Authentication required",
-    )
-        .into_response()
+) -> Result<DatasetWrite, Response> {
+    let principal = Principal::from_request(state, headers, cookies)?;
+    access::write_dataset(state, &principal, dataset_name)
+        .map_err(|r| r.write_response(&format!("dataset '{dataset_name}'")))
 }
 
 /// Map the request `Content-Type` to an RDF parsing format. Defaults to Turtle
@@ -141,16 +82,6 @@ fn graph_node(graph: Option<&str>) -> Result<NamedNode, Response> {
     })?;
     NamedNode::new(iri)
         .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid graph IRI").into_response())
-}
-
-fn dataset_store(state: &AppState, dataset_name: &str) -> Result<oxigraph::store::Store, Response> {
-    state.store_manager.get_dataset(dataset_name).ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            format!("Dataset '{dataset_name}' not found"),
-        )
-            .into_response()
-    })
 }
 
 /// Reject a consumer write to the concon-derived `…/graph/computed` graph
@@ -283,10 +214,8 @@ fn auto_recompute(store: &Store, dataset_name: &str, mode: RecomputeMode) {
 /// `_update`). Recomputing after every successful update keeps `computed`
 /// coherent and makes any `_update`-written `computed` triples non-durable (the
 /// rebuild clears and re-derives). Best-effort, like [`auto_recompute`].
-pub(crate) fn recompute_after_update(state: &AppState, dataset_name: &str) {
-    if let Some(store) = state.store_manager.get_dataset(dataset_name) {
-        auto_recompute(&store, dataset_name, RecomputeMode::Auto);
-    }
+pub(crate) fn recompute_after_update(dataset: &DatasetWrite) {
+    auto_recompute(dataset.store(), dataset.name(), RecomputeMode::Auto);
 }
 
 /// `PUT _graph` — replace a named graph: clear it, then load the body into it.
@@ -294,17 +223,13 @@ pub(crate) fn recompute_after_update(state: &AppState, dataset_name: &str) {
 /// recovers from a mid-load failure). `mode` says whether to rebuild
 /// `computed` afterwards (see [`RecomputeMode`]).
 pub fn put_graph(
-    state: &AppState,
-    dataset_name: &str,
+    dataset: &DatasetWrite,
     graph: Option<&str>,
     headers: &HeaderMap,
     body: &Bytes,
     mode: RecomputeMode,
 ) -> Response {
-    let store = match dataset_store(state, dataset_name) {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
+    let (store, dataset_name) = (dataset.store(), dataset.name());
     let node = match graph_node(graph) {
         Ok(n) => n,
         Err(r) => return r,
@@ -315,9 +240,9 @@ pub fn put_graph(
     if store.clear_graph(node.as_ref()).is_err() {
         return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to clear graph").into_response();
     }
-    let resp = load_into_graph(&store, node, body_format(headers), body);
+    let resp = load_into_graph(store, node, body_format(headers), body);
     if resp.status() == StatusCode::NO_CONTENT {
-        auto_recompute(&store, dataset_name, mode);
+        auto_recompute(store, dataset_name, mode);
     }
     resp
 }
@@ -325,17 +250,13 @@ pub fn put_graph(
 /// `POST _graph` — merge the body into a named graph (no clear). `mode` as
 /// for [`put_graph`].
 pub fn post_graph(
-    state: &AppState,
-    dataset_name: &str,
+    dataset: &DatasetWrite,
     graph: Option<&str>,
     headers: &HeaderMap,
     body: &Bytes,
     mode: RecomputeMode,
 ) -> Response {
-    let store = match dataset_store(state, dataset_name) {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
+    let (store, dataset_name) = (dataset.store(), dataset.name());
     let node = match graph_node(graph) {
         Ok(n) => n,
         Err(r) => return r,
@@ -343,9 +264,9 @@ pub fn post_graph(
     if let Some(r) = reject_if_computed(&node) {
         return r;
     }
-    let resp = load_into_graph(&store, node, body_format(headers), body);
+    let resp = load_into_graph(store, node, body_format(headers), body);
     if resp.status() == StatusCode::NO_CONTENT {
-        auto_recompute(&store, dataset_name, mode);
+        auto_recompute(store, dataset_name, mode);
     }
     resp
 }
@@ -364,16 +285,8 @@ fn load_into_graph(
 }
 
 /// `DELETE _graph` — clear a named graph. `mode` as for [`put_graph`].
-pub fn delete_graph(
-    state: &AppState,
-    dataset_name: &str,
-    graph: Option<&str>,
-    mode: RecomputeMode,
-) -> Response {
-    let store = match dataset_store(state, dataset_name) {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
+pub fn delete_graph(dataset: &DatasetWrite, graph: Option<&str>, mode: RecomputeMode) -> Response {
+    let (store, dataset_name) = (dataset.store(), dataset.name());
     let node = match graph_node(graph) {
         Ok(n) => n,
         Err(r) => return r,
@@ -383,7 +296,7 @@ pub fn delete_graph(
     }
     match store.clear_graph(node.as_ref()) {
         Ok(()) => {
-            auto_recompute(&store, dataset_name, mode);
+            auto_recompute(store, dataset_name, mode);
             StatusCode::NO_CONTENT.into_response()
         }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Failed to clear graph").into_response(),
@@ -395,12 +308,8 @@ pub fn delete_graph(
 /// auto-recompute, or a run of writes that deferred it (issue #15).
 /// Write-authorized (checked by the caller). Returns a JSON summary of the
 /// rebuild, including its `duration_ms`.
-pub fn recompute_graph(state: &AppState, dataset_name: &str) -> Response {
-    let store = match dataset_store(state, dataset_name) {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
-    match recompute_and_log(&store, dataset_name) {
+pub fn recompute_graph(dataset: &DatasetWrite) -> Response {
+    match recompute_and_log(dataset.store(), dataset.name()) {
         Ok(report) => (StatusCode::OK, axum::Json(report)).into_response(),
         Err(e) => {
             (StatusCode::INTERNAL_SERVER_ERROR, format!("Recompute failed: {e}")).into_response()
@@ -410,16 +319,18 @@ pub fn recompute_graph(state: &AppState, dataset_name: &str) -> Response {
 
 /// `PUT _doc[/<asset>]` — store the curated document (`asset = None`) or a
 /// companion asset (e.g. the stylesheet). Idempotent replace.
-pub fn put_doc(state: &AppState, dataset_name: &str, asset: Option<&str>, body: &Bytes) -> Response {
+pub fn put_doc(
+    state: &AppState,
+    dataset: &DatasetWrite,
+    asset: Option<&str>,
+    body: &Bytes,
+) -> Response {
     let filename = match asset {
         None => DOC_INDEX_FILE.to_string(),
         Some(name) if ontology::is_safe_asset_name(name) => name.to_string(),
         Some(_) => return (StatusCode::BAD_REQUEST, "Invalid asset name").into_response(),
     };
-    match state
-        .store_manager
-        .write_doc_file(dataset_name, &filename, body.to_vec())
-    {
+    match dataset.write_doc_file(state, &filename, body.to_vec()) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
@@ -588,19 +499,6 @@ mod tests {
         bad.assert_status(StatusCode::UNAUTHORIZED);
     }
 
-    #[test]
-    fn test_ct_eq() {
-        use super::ct_eq;
-        assert!(ct_eq("token", "token"));
-        assert!(!ct_eq("token", "tokem"));
-        assert!(!ct_eq("token", "tok"));
-        assert!(!ct_eq("", "x"));
-    }
-
-    // ---- Epic M: inference triggers + read-only computed graph ----
-
-    /// PUT to the reserved `…/graph/computed` graph is rejected (409) even with
-    /// valid write auth: it is concon-derived and read-only (M3).
     #[tokio::test]
     async fn test_put_computed_graph_rejected() {
         let server = TestServer::new(create_router(setup_state()));

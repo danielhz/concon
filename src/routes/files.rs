@@ -1,70 +1,50 @@
+//! Team file handlers. Every handler works on a grant from `access` (issue
+//! #17): a [`TeamFiles`] for reads (`access::read_team_files`) or a
+//! [`TeamFilesWrite`] for edits and deletes (`access::write_team_files`). No
+//! handler looks a catalog up by team path, so none can skip the check; the
+//! dispatcher in `content.rs` obtains the grant and answers a refused read
+//! exactly like a missing team (404, or the login page for an anonymous
+//! visitor of a browser page).
+
 use axum::body::Body;
-use axum::extract::Multipart;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use oxigraph::sparql::QueryResults;
+use oxigraph::store::Store;
 use serde::Deserialize;
 
-use crate::store::{sparql_query, sparql_update};
-use tower_cookies::Cookies;
-use uuid::Uuid;
-
-use super::web::get_username;
-use crate::auth::{self, FileAction};
+use crate::access::{self, Action, Object, Principal, TeamFiles, TeamFilesWrite};
+use crate::auth;
 use crate::state::AppState;
+use crate::store::{sparql_query, sparql_update};
 
-/// Browse files for a team.
+/// Browse the files of a team (`…/_files`).
 pub async fn files_browse(
     state: &AppState,
-    team_path: &str,
+    principal: &Principal,
+    files: &TeamFiles,
     team_url_prefix: &str,
-    cookies: &Cookies,
 ) -> Result<Html<String>, (StatusCode, String)> {
-    let session = get_username(cookies, state);
-    let admin = super::web::is_root_admin(&session, state);
+    let system = &state.store_manager.system;
+    let team_path = files.team_path();
+    let listed = files
+        .catalog()
+        .map(|c| list_files_from_catalog(c, team_path))
+        .unwrap_or_default();
+    let can_upload = access::allows(
+        system,
+        principal,
+        Action::Write,
+        Object::TeamFiles(team_path),
+    );
+    let can_delete = access::allows(
+        system,
+        principal,
+        Action::Delete,
+        Object::TeamFiles(team_path),
+    );
 
-    let files = list_files_from_catalog(state, team_path);
-
-    let can_upload = session.as_ref().map_or(false, |s| {
-        if let Some(team_iri) = resolve_team_iri(state, team_path) {
-            auth::can_access_files(
-                &state.store_manager.system,
-                &s.user_iri,
-                &team_iri,
-                FileAction::Write,
-            )
-        } else {
-            false
-        }
-    });
-
-    let can_delete = session.as_ref().map_or(false, |s| {
-        if let Some(team_iri) = resolve_team_iri(state, team_path) {
-            auth::can_access_files(
-                &state.store_manager.system,
-                &s.user_iri,
-                &team_iri,
-                FileAction::Delete,
-            )
-        } else {
-            false
-        }
-    });
-
-    // Build breadcrumbs from team path
-    let team_segments: Vec<&str> = if team_path == "root" {
-        Vec::new()
-    } else {
-        team_path.split('/').filter(|s| !s.is_empty()).collect()
-    };
-    let breadcrumbs: Vec<_> = team_segments
-        .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            let url = format!("/{}", team_segments[..=i].join("/"));
-            minijinja::context! { name => *name, url => url }
-        })
-        .collect();
+    let breadcrumbs = breadcrumbs(team_path);
 
     let tmpl = state
         .templates
@@ -73,12 +53,12 @@ pub async fn files_browse(
 
     let html = tmpl
         .render(minijinja::context! {
-            username => session.map(|s| s.username),
-            is_admin => admin,
+            username => principal.username(),
+            is_admin => principal.is_root_admin(system),
             team_path => team_path,
             team_url_prefix => team_url_prefix,
             breadcrumbs => breadcrumbs,
-            files => files,
+            files => listed,
             can_upload => can_upload,
             can_delete => can_delete,
         })
@@ -87,169 +67,41 @@ pub async fn files_browse(
     Ok(Html(html))
 }
 
-/// Upload a file (POST, multipart).
-pub async fn files_upload(
-    state: &AppState,
-    team_path: &str,
-    team_url_prefix: &str,
-    cookies: &Cookies,
-    mut multipart: Multipart,
-) -> Response {
-    let session = match get_username(cookies, state) {
-        Some(s) => s,
-        None => return Redirect::to("/_login").into_response(),
+/// Breadcrumb entries (name, url) for a team path (`root` → none).
+fn breadcrumbs(team_path: &str) -> Vec<minijinja::Value> {
+    let segments: Vec<&str> = if team_path == "root" {
+        Vec::new()
+    } else {
+        team_path.split('/').filter(|s| !s.is_empty()).collect()
     };
-
-    let team_iri = match resolve_team_iri(state, team_path) {
-        Some(iri) => iri,
-        None => return (StatusCode::NOT_FOUND, "Team not found").into_response(),
-    };
-
-    if !auth::can_access_files(
-        &state.store_manager.system,
-        &session.user_iri,
-        &team_iri,
-        FileAction::Write,
-    ) {
-        return (StatusCode::FORBIDDEN, "Not authorized to upload files").into_response();
-    }
-
-    let mut file_data: Option<Vec<u8>> = None;
-    let mut file_name = String::new();
-    let mut title = String::new();
-    let mut authors = String::new();
-    let mut year = String::new();
-    let mut doi = String::new();
-
-    while let Ok(Some(field)) = multipart.next_field().await {
-        let name = field.name().unwrap_or("").to_string();
-        match name.as_str() {
-            "file" => {
-                file_name = field.file_name().unwrap_or("unknown.pdf").to_string();
-                let content_type = field
-                    .content_type()
-                    .unwrap_or("application/octet-stream")
-                    .to_string();
-                if content_type != "application/pdf" {
-                    return (StatusCode::BAD_REQUEST, "Only PDF files are accepted")
-                        .into_response();
-                }
-                match field.bytes().await {
-                    Ok(bytes) => file_data = Some(bytes.to_vec()),
-                    Err(e) => {
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            format!("Failed to read file: {}", e),
-                        )
-                            .into_response();
-                    }
-                }
-            }
-            "title" => {
-                title = field.text().await.unwrap_or_default();
-            }
-            "authors" => {
-                authors = field.text().await.unwrap_or_default();
-            }
-            "year" => {
-                year = field.text().await.unwrap_or_default();
-            }
-            "doi" => {
-                doi = field.text().await.unwrap_or_default();
-            }
-            _ => {}
-        }
-    }
-
-    let data = match file_data {
-        Some(d) if !d.is_empty() => d,
-        _ => return (StatusCode::BAD_REQUEST, "No file provided").into_response(),
-    };
-
-    let file_size = data.len();
-    let uuid = Uuid::new_v4().to_string();
-
-    // Save file to disk
-    let file_dir = state.files_dir.join(team_path);
-    if let Err(e) = std::fs::create_dir_all(&file_dir) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to create directory: {}", e),
-        )
-            .into_response();
-    }
-
-    let file_path = file_dir.join(format!("{}.pdf", uuid));
-    if let Err(e) = std::fs::write(&file_path, &data) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to write file: {}", e),
-        )
-            .into_response();
-    }
-
-    // Insert metadata into catalog
-    let catalog = match state.store_manager.get_or_create_file_catalog(team_path) {
-        Ok(c) => c,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to open catalog: {}", e),
-            )
-                .into_response();
-        }
-    };
-
-    let now = chrono::Utc::now().to_rfc3339();
-    let user_iri = session.user_iri.trim_matches(|c| c == '<' || c == '>');
-
-    // Escape quotes in metadata strings
-    let title_escaped = title.replace('"', r#"\""#);
-    let authors_escaped = authors.replace('"', r#"\""#);
-    let file_name_escaped = file_name.replace('"', r#"\""#);
-    let doi_escaped = doi.replace('"', r#"\""#);
-
-    let insert = format!(
-        r#"
-        PREFIX mlipe: <https://mlipe.2mia.org/ontology#>
-        PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
-        INSERT DATA {{
-            <https://mlipe.2mia.org/files/{uuid}> a mlipe:File ;
-                mlipe:fileName "{file_name_escaped}" ;
-                mlipe:fileTitle "{title_escaped}" ;
-                mlipe:fileAuthors "{authors_escaped}" ;
-                mlipe:fileYear "{year}" ;
-                mlipe:fileDOI "{doi_escaped}" ;
-                mlipe:fileSize {file_size} ;
-                mlipe:mimeType "application/pdf" ;
-                mlipe:uploadedBy <{user_iri}> ;
-                mlipe:uploadedAt "{now}"^^xsd:dateTime .
-        }}
-        "#,
-    );
-
-    if let Err(e) = sparql_update(&catalog, &insert) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to insert metadata: {}", e),
-        )
-            .into_response();
-    }
-
-    Redirect::to(&format!("{}/_files", team_url_prefix)).into_response()
+    segments
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let url = format!("/{}", segments[..=i].join("/"));
+            minijinja::context! { name => *name, url => url }
+        })
+        .collect()
 }
 
-/// Download a file by UUID.
-pub async fn file_download(state: &AppState, team_path: &str, file_id: &str) -> Response {
-    // Get original filename from catalog
-    let original_name =
-        get_file_metadata_field(state, team_path, file_id, "mlipe:fileName", "mlipe")
-            .unwrap_or_else(|| format!("{}.pdf", file_id));
-
-    let file_path = state
-        .files_dir
-        .join(team_path)
-        .join(format!("{}.pdf", file_id));
+/// Download a file by UUID (`…/_files/{uuid}`). The file must be listed in
+/// the team's catalog: a file that is not (or a team without a catalog) is
+/// "not found", like a team the caller may not read.
+pub async fn file_download(state: &AppState, files: &TeamFiles, file_id: &str) -> Response {
+    let Some(catalog) = files.catalog() else {
+        return access::not_found();
+    };
+    let Some(meta) = get_file_all_metadata(catalog, file_id) else {
+        return access::not_found();
+    };
+    let Some(file_path) = files.file_path(state, file_id) else {
+        return access::not_found();
+    };
+    let original_name = if meta.file_name.is_empty() {
+        format!("{file_id}.pdf")
+    } else {
+        meta.file_name
+    };
 
     match tokio::fs::read(&file_path).await {
         Ok(data) => {
@@ -263,40 +115,30 @@ pub async fn file_download(state: &AppState, team_path: &str, file_id: &str) -> 
             );
             (headers, Body::from(data)).into_response()
         }
-        Err(_) => (StatusCode::NOT_FOUND, "File not found on disk").into_response(),
+        Err(_) => access::not_found(),
     }
 }
 
-/// Show file metadata detail page (GET).
+/// Show the metadata page of a file (`…/_files/{uuid}/_view`).
 pub async fn file_view(
     state: &AppState,
-    team_path: &str,
+    principal: &Principal,
+    files: &TeamFiles,
     team_url_prefix: &str,
     file_id: &str,
-    cookies: &Cookies,
 ) -> Result<Html<String>, (StatusCode, String)> {
-    let session = get_username(cookies, state);
-    let admin = super::web::is_root_admin(&session, state);
-
-    let meta = get_file_all_metadata(state, team_path, file_id).ok_or((
-        StatusCode::NOT_FOUND,
-        format!("File '{}' not found", file_id),
-    ))?;
-
-    let references = get_file_references(state, team_path, file_id);
-
-    let can_edit = session.as_ref().map_or(false, |s| {
-        if let Some(team_iri) = resolve_team_iri(state, team_path) {
-            auth::can_access_files(
-                &state.store_manager.system,
-                &s.user_iri,
-                &team_iri,
-                FileAction::Write,
-            )
-        } else {
-            false
-        }
-    });
+    let system = &state.store_manager.system;
+    let team_path = files.team_path();
+    let not_found = || (StatusCode::NOT_FOUND, "Not found".to_string());
+    let catalog = files.catalog().ok_or_else(not_found)?;
+    let meta = get_file_all_metadata(catalog, file_id).ok_or_else(not_found)?;
+    let references = get_file_references(catalog, file_id);
+    let can_edit = access::allows(
+        system,
+        principal,
+        Action::Write,
+        Object::TeamFiles(team_path),
+    );
 
     let tmpl = state
         .templates
@@ -305,8 +147,8 @@ pub async fn file_view(
 
     let html = tmpl
         .render(minijinja::context! {
-            username => session.map(|s| s.username),
-            is_admin => admin,
+            username => principal.username(),
+            is_admin => principal.is_root_admin(system),
             team_path => team_path,
             team_url_prefix => team_url_prefix,
             file_id => file_id,
@@ -333,35 +175,17 @@ pub async fn file_view(
     Ok(Html(html))
 }
 
-/// Show file metadata edit form (GET).
+/// Show the metadata edit form (`…/_files/{uuid}/_edit`, GET).
 pub async fn file_edit_form(
     state: &AppState,
-    team_path: &str,
+    principal: &Principal,
+    files: &TeamFilesWrite,
     team_url_prefix: &str,
     file_id: &str,
-    cookies: &Cookies,
 ) -> Result<Html<String>, (StatusCode, String)> {
-    let session = match get_username(cookies, state) {
-        Some(s) => s,
-        None => return Err((StatusCode::UNAUTHORIZED, "Login required".into())),
-    };
-
-    let team_iri = resolve_team_iri(state, team_path)
-        .ok_or((StatusCode::NOT_FOUND, "Team not found".into()))?;
-
-    if !auth::can_access_files(
-        &state.store_manager.system,
-        &session.user_iri,
-        &team_iri,
-        FileAction::Write,
-    ) {
-        return Err((StatusCode::FORBIDDEN, "Not authorized".into()));
-    }
-
-    let meta = get_file_all_metadata(state, team_path, file_id).ok_or((
-        StatusCode::NOT_FOUND,
-        format!("File '{}' not found", file_id),
-    ))?;
+    let not_found = || (StatusCode::NOT_FOUND, "Not found".to_string());
+    let catalog = files.catalog().ok_or_else(not_found)?;
+    let meta = get_file_all_metadata(catalog, file_id).ok_or_else(not_found)?;
 
     let tmpl = state
         .templates
@@ -370,8 +194,8 @@ pub async fn file_edit_form(
 
     let html = tmpl
         .render(minijinja::context! {
-            username => session.username,
-            team_path => team_path,
+            username => principal.username(),
+            team_path => files.team_path(),
             team_url_prefix => team_url_prefix,
             file_id => file_id,
             file_name => meta.file_name,
@@ -413,38 +237,19 @@ pub struct FileEditForm {
     pub affiliations: String,
 }
 
-/// Submit file metadata edit (POST).
+/// Submit the metadata edit form (`…/_files/{uuid}/_edit`, POST).
 pub async fn file_edit_submit(
-    state: &AppState,
-    team_path: &str,
+    files: &TeamFilesWrite,
     team_url_prefix: &str,
     file_id: &str,
-    cookies: &Cookies,
     form: FileEditForm,
 ) -> Response {
-    let session = match get_username(cookies, state) {
-        Some(s) => s,
-        None => return Redirect::to("/_login").into_response(),
+    let Some(catalog) = files.catalog() else {
+        return access::not_found();
     };
-
-    let team_iri = match resolve_team_iri(state, team_path) {
-        Some(iri) => iri,
-        None => return (StatusCode::NOT_FOUND, "Team not found").into_response(),
-    };
-
-    if !auth::can_access_files(
-        &state.store_manager.system,
-        &session.user_iri,
-        &team_iri,
-        FileAction::Write,
-    ) {
-        return (StatusCode::FORBIDDEN, "Not authorized").into_response();
+    if !crate::store::is_valid_name_segment(file_id) {
+        return access::not_found();
     }
-
-    let catalog = match state.store_manager.get_file_catalog(team_path) {
-        Some(c) => c,
-        None => return (StatusCode::NOT_FOUND, "File catalog not found").into_response(),
-    };
 
     let file_iri = format!("https://mlipe.2mia.org/files/{}", file_id);
 
@@ -508,7 +313,7 @@ pub async fn file_edit_submit(
         "#,
     );
 
-    if let Err(e) = sparql_update(&catalog, &update) {
+    if let Err(e) = sparql_update(catalog, &update) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed to update: {}", e),
@@ -519,35 +324,18 @@ pub async fn file_edit_submit(
     Redirect::to(&format!("{}/_files", team_url_prefix)).into_response()
 }
 
-/// Delete a file (POST).
+/// Delete a file (`…/_files/{uuid}/_delete`, POST): its catalog entry and
+/// the file on disk.
 pub async fn file_delete(
     state: &AppState,
-    team_path: &str,
+    files: &TeamFilesWrite,
     team_url_prefix: &str,
     file_id: &str,
-    cookies: &Cookies,
 ) -> Response {
-    let session = match get_username(cookies, state) {
-        Some(s) => s,
-        None => return Redirect::to("/_login").into_response(),
+    let Some(file_path) = files.file_path(state, file_id) else {
+        return access::not_found();
     };
-
-    let team_iri = match resolve_team_iri(state, team_path) {
-        Some(iri) => iri,
-        None => return (StatusCode::NOT_FOUND, "Team not found").into_response(),
-    };
-
-    if !auth::can_access_files(
-        &state.store_manager.system,
-        &session.user_iri,
-        &team_iri,
-        FileAction::Delete,
-    ) {
-        return (StatusCode::FORBIDDEN, "Not authorized to delete files").into_response();
-    }
-
-    // Remove from catalog
-    if let Some(catalog) = state.store_manager.get_file_catalog(team_path) {
+    if let Some(catalog) = files.catalog() {
         let file_iri = format!("https://mlipe.2mia.org/files/{}", file_id);
         let delete = format!(
             r#"
@@ -557,29 +345,14 @@ pub async fn file_delete(
             }}
             "#,
         );
-        let _ = sparql_update(&catalog, &delete);
+        let _ = sparql_update(catalog, &delete);
     }
-
-    // Remove from disk
-    let file_path = state
-        .files_dir
-        .join(team_path)
-        .join(format!("{}.pdf", file_id));
     let _ = std::fs::remove_file(&file_path);
 
     Redirect::to(&format!("{}/_files", team_url_prefix)).into_response()
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────
-
-fn resolve_team_iri(state: &AppState, team_path: &str) -> Option<String> {
-    if team_path == "root" || team_path.is_empty() {
-        auth::resolve_team_path(&state.store_manager.system, &[])
-    } else {
-        let segments: Vec<String> = team_path.split('/').map(|s| s.to_string()).collect();
-        auth::resolve_team_path(&state.store_manager.system, &segments)
-    }
-}
 
 struct FileMeta {
     file_name: String,
@@ -599,8 +372,12 @@ struct FileMeta {
     affiliations: String,
 }
 
-fn get_file_all_metadata(state: &AppState, team_path: &str, file_id: &str) -> Option<FileMeta> {
-    let catalog = state.store_manager.get_file_catalog(team_path)?;
+/// The catalog entry of `file_id`, or `None` when the catalog has no
+/// `mlipe:File` with that id (or the id could not be one).
+fn get_file_all_metadata(catalog: &Store, file_id: &str) -> Option<FileMeta> {
+    if !crate::store::is_valid_name_segment(file_id) {
+        return None;
+    }
     let file_iri = format!("https://mlipe.2mia.org/files/{}", file_id);
 
     let query = format!(
@@ -638,69 +415,32 @@ fn get_file_all_metadata(state: &AppState, team_path: &str, file_id: &str) -> Op
             .unwrap_or_default()
     };
 
-    if let Ok(QueryResults::Solutions(solutions)) = sparql_query(&catalog, &query) {
-        if let Some(solution) = solutions.flatten().next() {
-            return Some(FileMeta {
-                file_name: g(&solution, "fileName"),
-                title: g(&solution, "title"),
-                authors: g(&solution, "authors"),
-                year: g(&solution, "year"),
-                doi: g(&solution, "doi"),
-                abstract_text: g(&solution, "abstract"),
-                journal: g(&solution, "journal"),
-                volume: g(&solution, "volume"),
-                issue: g(&solution, "issue"),
-                pages: g(&solution, "pages"),
-                publisher: g(&solution, "publisher"),
-                issn: g(&solution, "issn"),
-                arxiv_id: g(&solution, "arxivId"),
-                keywords: g(&solution, "keywords"),
-                affiliations: g(&solution, "affiliations"),
-            });
-        }
+    if let Ok(QueryResults::Solutions(solutions)) = sparql_query(catalog, &query)
+        && let Some(solution) = solutions.flatten().next()
+    {
+        return Some(FileMeta {
+            file_name: g(&solution, "fileName"),
+            title: g(&solution, "title"),
+            authors: g(&solution, "authors"),
+            year: g(&solution, "year"),
+            doi: g(&solution, "doi"),
+            abstract_text: g(&solution, "abstract"),
+            journal: g(&solution, "journal"),
+            volume: g(&solution, "volume"),
+            issue: g(&solution, "issue"),
+            pages: g(&solution, "pages"),
+            publisher: g(&solution, "publisher"),
+            issn: g(&solution, "issn"),
+            arxiv_id: g(&solution, "arxivId"),
+            keywords: g(&solution, "keywords"),
+            affiliations: g(&solution, "affiliations"),
+        });
     }
 
     None
 }
 
-fn get_file_metadata_field(
-    state: &AppState,
-    team_path: &str,
-    file_id: &str,
-    field: &str,
-    _ns_hint: &str,
-) -> Option<String> {
-    let catalog = state.store_manager.get_file_catalog(team_path)?;
-    let file_iri = format!("https://mlipe.2mia.org/files/{}", file_id);
-
-    let query = format!(
-        r#"
-        PREFIX mlipe: <https://mlipe.2mia.org/ontology#>
-        PREFIX dcterms: <http://purl.org/dc/terms/>
-        PREFIX bibo: <http://purl.org/ontology/bibo/>
-        SELECT ?val WHERE {{
-            <{file_iri}> {field} ?val .
-        }}
-        LIMIT 1
-        "#,
-    );
-
-    if let Ok(QueryResults::Solutions(solutions)) = sparql_query(&catalog, &query) {
-        if let Some(solution) = solutions.flatten().next() {
-            return solution
-                .get("val")
-                .map(|v| auth::strip_literal(&v.to_string()));
-        }
-    }
-
-    None
-}
-
-fn get_file_references(state: &AppState, team_path: &str, file_id: &str) -> Vec<String> {
-    let catalog = match state.store_manager.get_file_catalog(team_path) {
-        Some(c) => c,
-        None => return Vec::new(),
-    };
+fn get_file_references(catalog: &Store, file_id: &str) -> Vec<String> {
     let file_iri = format!("https://mlipe.2mia.org/files/{}", file_id);
 
     let query = format!(
@@ -713,7 +453,7 @@ fn get_file_references(state: &AppState, team_path: &str, file_id: &str) -> Vec<
     );
 
     let mut refs = Vec::new();
-    if let Ok(QueryResults::Solutions(solutions)) = sparql_query(&catalog, &query) {
+    if let Ok(QueryResults::Solutions(solutions)) = sparql_query(catalog, &query) {
         for solution in solutions.flatten() {
             if let Some(val) = solution.get("ref") {
                 let iri = val.to_string();
@@ -729,78 +469,27 @@ fn get_file_references(state: &AppState, team_path: &str, file_id: &str) -> Vec<
     refs
 }
 
-/// List files from this team's catalog and all sub-team catalogs recursively.
-pub fn list_files_recursive(state: &AppState, team_path: &str) -> Vec<minijinja::Value> {
-    let mut all_files = Vec::new();
-
-    // List this team's files
-    all_files.extend(list_files_from_catalog(state, team_path));
-
-    // Scan for sub-team catalogs on disk
-    if let Some(catalogs_dir) = state.store_manager.catalogs_dir() {
-        if team_path == "root" {
-            // Root team: scan all top-level catalogs
-            scan_all_catalogs(&catalogs_dir, state, &mut all_files);
-        } else {
-            // Sub-team: scan children under this team's path
-            let target = catalogs_dir.join(team_path);
-            if target.exists() {
-                scan_subdirs(&target, team_path, state, &mut all_files);
-            }
-        }
-    }
-
-    all_files
-}
-
-fn scan_all_catalogs(base: &std::path::Path, state: &AppState, files: &mut Vec<minijinja::Value>) {
-    if let Ok(entries) = std::fs::read_dir(base) {
-        for entry in entries.flatten() {
-            if !entry.file_type().map_or(false, |t| t.is_dir()) {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().to_string();
-            // Check if this is an Oxigraph store (catalog)
-            if entry.path().join("CURRENT").exists() {
-                files.extend(list_files_from_catalog(state, &name));
-            }
-            // Also recurse into subdirectories
-            scan_subdirs(&entry.path(), &name, state, files);
-        }
-    }
-}
-
-fn scan_subdirs(
-    dir: &std::path::Path,
-    parent_path: &str,
+/// The files `principal` may read in the team at `team_path` and in the
+/// teams below it — the team page's file list. Catalogs the principal may
+/// not read are left out entirely.
+pub fn list_readable_files(
     state: &AppState,
-    files: &mut Vec<minijinja::Value>,
-) {
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if !entry.file_type().map_or(false, |t| t.is_dir()) {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().to_string();
-            // Skip Oxigraph internal files
-            if name.starts_with('.') {
-                continue;
-            }
-            let child_path = format!("{}/{}", parent_path, name);
-            if entry.path().join("CURRENT").exists() {
-                files.extend(list_files_from_catalog(state, &child_path));
-            }
-            scan_subdirs(&entry.path(), &child_path, state, files);
-        }
-    }
+    principal: &Principal,
+    team_path: &str,
+) -> Vec<minijinja::Value> {
+    access::readable_team_files_recursive(state, principal, team_path)
+        .iter()
+        .flat_map(|files| {
+            files
+                .catalog()
+                .map(|c| list_files_from_catalog(c, files.team_path()))
+                .unwrap_or_default()
+        })
+        .collect()
 }
 
-pub fn list_files_from_catalog(state: &AppState, team_path: &str) -> Vec<minijinja::Value> {
-    let catalog = match state.store_manager.get_file_catalog(team_path) {
-        Some(c) => c,
-        None => return Vec::new(),
-    };
-
+/// The entries of one catalog, newest upload first, as template rows.
+pub fn list_files_from_catalog(catalog: &Store, team_path: &str) -> Vec<minijinja::Value> {
     let query = r#"
         PREFIX mlipe: <https://mlipe.2mia.org/ontology#>
         PREFIX dcterms: <http://purl.org/dc/terms/>
@@ -821,7 +510,7 @@ pub fn list_files_from_catalog(state: &AppState, team_path: &str) -> Vec<minijin
     "#;
 
     let mut files = Vec::new();
-    if let Ok(QueryResults::Solutions(solutions)) = sparql_query(&catalog, query) {
+    if let Ok(QueryResults::Solutions(solutions)) = sparql_query(catalog, query) {
         for solution in solutions.flatten() {
             let file_iri = solution
                 .get("file")

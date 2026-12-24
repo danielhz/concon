@@ -517,52 +517,28 @@ pub fn invalid_team_names(store: &Store) -> Vec<String> {
     names
 }
 
-/// Get all public datasets from the system store.
-pub fn get_public_datasets(store: &Store) -> Vec<DatasetInfo> {
-    let query = r#"
-        PREFIX mlipe: <https://mlipe.2mia.org/ontology#>
-        SELECT ?name WHERE {
-            ?ds a mlipe:Dataset ;
-                mlipe:datasetName ?name ;
-                mlipe:hasVisibility mlipe:PublicVisibility .
-        }
-    "#;
-
-    let mut datasets = Vec::new();
-    if let Ok(QueryResults::Solutions(solutions)) = sparql_query(store, query) {
-        for solution in solutions.flatten() {
-            if let Some(name) = solution.get("name") {
-                datasets.push(DatasetInfo {
-                    name: strip_literal(&name.to_string()),
-                });
-            }
-        }
-    }
-    datasets
-}
-
-/// Whether a dataset (by its qualified `datasetName`, e.g. "mlips/mlips") has
-/// `mlipe:hasVisibility = PublicVisibility`. Used for the anonymous-read gate.
-/// Resolved by membership in `get_public_datasets` so the URL-derived name is
-/// never interpolated into SPARQL (no injection).
-pub fn is_dataset_public(store: &Store, name: &str) -> bool {
-    get_public_datasets(store).iter().any(|d| d.name == name)
+/// The `(username, password)` of an `Authorization: Basic …` header value;
+/// `None` for any other scheme or a malformed value.
+pub fn basic_credentials(value: &str) -> Option<(String, String)> {
+    use base64::Engine;
+    let b64 = value
+        .strip_prefix("Basic ")
+        .or_else(|| value.strip_prefix("basic "))?;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .ok()?;
+    let creds = String::from_utf8(decoded).ok()?;
+    let (username, password) = creds.split_once(':')?;
+    Some((username.to_string(), password.to_string()))
 }
 
 /// Verify HTTP Basic credentials from an `Authorization` header against the
 /// user store. Returns the authenticated user's IRI (e.g. `<https://…/users/x>`)
 /// on success. Used to authenticate the non-interactive ingest loader.
 pub fn authenticate_basic(store: &Store, authorization: Option<&str>) -> Option<String> {
-    use base64::Engine;
-    let value = authorization?;
-    let b64 = value.strip_prefix("Basic ").or_else(|| value.strip_prefix("basic "))?;
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(b64.trim())
-        .ok()?;
-    let creds = String::from_utf8(decoded).ok()?;
-    let (username, password) = creds.split_once(':')?;
-    let (user_iri, hash) = find_user_by_username(store, username)?;
-    if verify_password(password, &hash) {
+    let (username, password) = basic_credentials(authorization?)?;
+    let (user_iri, hash) = find_user_by_username(store, &username)?;
+    if verify_password(&password, &hash) {
         Some(user_iri)
     } else {
         None
@@ -643,57 +619,6 @@ pub fn is_team_admin(store: &Store, user_iri: &str, team_iri: &str) -> bool {
 /// dataset's metadata to exist.)
 pub fn can_create_dataset_in_team(store: &Store, user_iri: &str, team_iri: &str) -> bool {
     is_root_admin(store, user_iri) || is_team_admin(store, user_iri, team_iri)
-}
-
-/// Get datasets accessible to a user.
-///
-/// - Root team admins see ALL datasets.
-/// - Public datasets are visible to everyone (handled by get_public_datasets).
-/// - LoggedUsersVisibility datasets are visible to any authenticated user.
-/// - TeamOnlyVisibility datasets are visible only if the user is an admin of
-///   the owning team, or has a role with QueryAction in the owning team.
-pub fn get_user_datasets(store: &Store, user_iri: &str) -> Vec<DatasetInfo> {
-    let iri = user_iri.trim_matches(|c| c == '<' || c == '>');
-
-    // Root team admins see everything
-    if is_root_admin(store, user_iri) {
-        let query = r#"
-            PREFIX mlipe: <https://mlipe.2mia.org/ontology#>
-            SELECT DISTINCT ?name WHERE {
-                ?ds a mlipe:Dataset ;
-                    mlipe:datasetName ?name .
-            }
-        "#;
-        return query_dataset_names(store, query);
-    }
-
-    // Regular authenticated users
-    let query = format!(
-        r#"
-        PREFIX mlipe: <https://mlipe.2mia.org/ontology#>
-        SELECT DISTINCT ?name WHERE {{
-            ?ds a mlipe:Dataset ;
-                mlipe:datasetName ?name .
-            {{
-                ?ds mlipe:hasVisibility mlipe:PublicVisibility .
-            }} UNION {{
-                ?ds mlipe:hasVisibility mlipe:LoggedUsersVisibility .
-            }} UNION {{
-                ?ds mlipe:hasVisibility mlipe:TeamOnlyVisibility .
-                ?team mlipe:ownsDataset ?ds ;
-                      mlipe:hasAdmin <{iri}> .
-            }} UNION {{
-                ?ds mlipe:hasVisibility mlipe:TeamOnlyVisibility .
-                ?team mlipe:ownsDataset ?ds .
-                <{iri}> mlipe:hasRole ?role .
-                ?role mlipe:roleInTeam ?team ;
-                      mlipe:permitsAction mlipe:QueryAction .
-            }}
-        }}
-        "#,
-    );
-
-    query_dataset_names(store, &query)
 }
 
 fn query_dataset_names(store: &Store, query: &str) -> Vec<DatasetInfo> {
@@ -1192,40 +1117,6 @@ pub fn get_sub_teams(store: &Store, parent_segments: &[String]) -> Vec<TeamInfo>
         }
     }
     teams
-}
-
-/// Get datasets owned by a team and all its sub-teams, identified by path segments.
-/// Uses the dataset name prefix to match (e.g., "MetaLearn/" matches all
-/// datasets under MetaLearn and its sub-teams).
-pub fn get_team_datasets_by_path(store: &Store, team_segments: &[String]) -> Vec<DatasetInfo> {
-    let prefix = if team_segments.is_empty() {
-        // Root team: return all datasets
-        String::new()
-    } else {
-        format!("{}/", team_segments.join("/"))
-    };
-
-    let query = r#"
-        PREFIX mlipe: <https://mlipe.2mia.org/ontology#>
-        SELECT ?name WHERE {
-            ?ds a mlipe:Dataset ;
-                mlipe:datasetName ?name .
-        }
-        ORDER BY ?name
-    "#;
-
-    let mut datasets = Vec::new();
-    if let Ok(QueryResults::Solutions(solutions)) = sparql_query(store, query) {
-        for solution in solutions.flatten() {
-            if let Some(name) = solution.get("name") {
-                let name = strip_literal(&name.to_string());
-                if prefix.is_empty() || name.starts_with(&prefix) {
-                    datasets.push(DatasetInfo { name });
-                }
-            }
-        }
-    }
-    datasets
 }
 
 /// Strip surrounding quotes and optional datatype suffix from an RDF literal string.

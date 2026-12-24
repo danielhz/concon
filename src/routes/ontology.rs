@@ -24,6 +24,7 @@ use oxigraph::sparql::QueryResults;
 use oxigraph::store::Store;
 
 use super::entity;
+use crate::access::DatasetRead;
 use crate::state::AppState;
 use crate::store::{DOC_INDEX_FILE, sparql_query, sparql_query_union};
 
@@ -37,20 +38,17 @@ const ONTOLOGY_GRAPHS: [&str; 2] = [
     "https://w3id.org/mlips/graph/vocab",
 ];
 
-/// Serve the curated ontology document for `dataset_name`. `url_prefix` is the
-/// dataset base, threaded through for the Epic-B serve-time augmentation that
-/// will inject per-concept controls; the document is currently served verbatim.
-pub fn serve_doc(state: &AppState, dataset_name: &str, url_prefix: &str) -> Response {
-    let Some(bytes) = state.store_manager.read_doc_file(dataset_name, DOC_INDEX_FILE) else {
+/// Serve the curated ontology document of the granted dataset. `url_prefix`
+/// is the dataset base, threaded through for the Epic-B serve-time
+/// augmentation that will inject per-concept controls; the document is
+/// currently served verbatim.
+pub fn serve_doc(state: &AppState, dataset: &DatasetRead, url_prefix: &str) -> Response {
+    let Some(bytes) = dataset.doc_file(state, DOC_INDEX_FILE) else {
         return (StatusCode::NOT_FOUND, "No document for this dataset").into_response();
     };
     // External terms (used-not-defined) are derived live from the dataset, so
     // the doc's "External terms" section stays current as the KG grows.
-    let external = state
-        .store_manager
-        .get_dataset(dataset_name)
-        .map(|store| external_terms(&store, url_prefix))
-        .unwrap_or_default();
+    let external = external_terms(dataset.store(), url_prefix);
     let html = augment_doc(
         String::from_utf8_lossy(&bytes).into_owned(),
         url_prefix,
@@ -471,13 +469,13 @@ fn xml_escape(s: &str) -> String {
 }
 
 /// Serve a companion asset of the document (e.g. its stylesheet) from the
-/// dataset's doc store. The file name is a single path segment; it is
+/// granted dataset's doc store. The file name is a single path segment; it is
 /// sanitised to block traversal before touching the store.
-pub fn serve_doc_asset(state: &AppState, dataset_name: &str, filename: &str) -> Response {
+pub fn serve_doc_asset(state: &AppState, dataset: &DatasetRead, filename: &str) -> Response {
     if !is_safe_asset_name(filename) {
         return (StatusCode::BAD_REQUEST, "Invalid asset name").into_response();
     }
-    match state.store_manager.read_doc_file(dataset_name, filename) {
+    match dataset.doc_file(state, filename) {
         Some(bytes) => (
             [(header::CONTENT_TYPE, asset_content_type(filename))],
             bytes,
@@ -487,17 +485,10 @@ pub fn serve_doc_asset(state: &AppState, dataset_name: &str, filename: &str) -> 
     }
 }
 
-/// Serialize the ontology (schema + vocabulary graphs) of `dataset_name` in the
-/// negotiated RDF `format` (`"ttl"`, `"owl"`, `"nt"`, or `"jsonld"`; see
-/// `entity::rdf_format_for`).
-pub fn dump_ontology_rdf(state: &AppState, dataset_name: &str, format: &str) -> Response {
-    let Some(store) = state.store_manager.get_dataset(dataset_name) else {
-        return (
-            StatusCode::NOT_FOUND,
-            format!("Dataset '{dataset_name}' not found"),
-        )
-            .into_response();
-    };
+/// Serialize the ontology (schema + vocabulary graphs) of the granted dataset
+/// in the negotiated RDF `format` (`"ttl"`, `"owl"`, `"nt"`, or `"jsonld"`;
+/// see `entity::rdf_format_for`).
+pub fn dump_ontology_rdf(store: &Store, format: &str) -> Response {
     let values = ONTOLOGY_GRAPHS
         .iter()
         .map(|g| format!("<{g}>"))
@@ -506,7 +497,7 @@ pub fn dump_ontology_rdf(state: &AppState, dataset_name: &str, format: &str) -> 
     let q = format!(
         "CONSTRUCT {{ ?s ?p ?o }} WHERE {{ GRAPH ?g {{ ?s ?p ?o }} VALUES ?g {{ {values} }} }}"
     );
-    let triples = match sparql_query(&store, &q) {
+    let triples = match sparql_query(store, &q) {
         Ok(QueryResults::Graph(t)) => t,
         _ => return (StatusCode::INTERNAL_SERVER_ERROR, "Query error").into_response(),
     };

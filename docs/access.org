@@ -1,0 +1,124 @@
+#+TITLE: Concon Access Rules: Who May Read What
+
+This document is the one place where the read rules for datasets and team files are stated. =docs/visibility.org=, =docs/file-sharing.org=, =docs/team-hierarchy.org= and =ontology.org= link here instead of restating them. The code applies them in a single function, =access::allows= (=src/access.rs=); every read route obtains its data through that module, and the tests in =src/routes/read_access_tests.rs= read the table of cases at the end of this document, so the three cannot drift apart.
+
+* Vocabulary
+
+- A user is a /member/ of a team through =mlipe:hasMember=, and an /admin/ through =mlipe:hasAdmin=. Every user is a member of the root team.
+- A /role/ (=mlipe:hasRole=) is bound to one team (=mlipe:roleInTeam=) and permits actions (=mlipe:permitsAction=). The actions that matter for reading are =mlipe:QueryAction= (datasets) and =mlipe:FileReadAction= (files).
+- A team /above/ another is any ancestor in the team tree (=mlipe:hasParentTeam=, see =team-hierarchy.org=). Permissions in a team also hold in the teams below it.
+- A dataset has one visibility (=mlipe:hasVisibility=): =mlipe:PublicVisibility=, =mlipe:LoggedUsersVisibility= or =mlipe:TeamOnlyVisibility=.
+
+* The rules
+
+| What                                 | Who can read it                                                                                                                                                                                                         |
+|--------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Files of a team, with their metadata | Members and admins of the team or of a team above it, and users with a role in one of these teams that allows reading files. Exception: members of the root team cannot read files just because they are members of it. |
+| Team-only dataset                    | Admins of the owning team or of a team above it, and users with a role in one of these teams that allows queries                                                                                                        |
+| Dataset for logged-in users          | Every logged-in user                                                                                                                                                                                                    |
+| Public dataset                       | Everyone, without login                                                                                                                                                                                                 |
+| All files and datasets               | Admins of the root team                                                                                                                                                                                                 |
+
+Consequences worth spelling out, with a team =materials= and a sub-team =materials/atomistic=:
+
+- A member of =atomistic= cannot read its team-only datasets just because they are a member. Membership grants file reading, not dataset reading.
+- An admin of =materials= can read the team-only datasets and the files of =atomistic=.
+- Not every user can read the files of every team: root-team membership, which every user has, grants nothing by itself.
+- A dataset without a visibility (no metadata) is readable by nobody.
+- The write-only ingest token is not a user: on reads it counts as anonymous.
+
+Writing is not covered here. The write and delete rules are unchanged by this document (=auth::can_write_dataset=, =auth::can_access_files=); =access::allows= only routes them.
+
+* How reads answer
+
+- A read that is refused answers exactly like a read of something that does not exist: =404 Not Found=. Nobody learns whether a dataset or a team exists by asking for it.
+- A browser page may instead send a visitor who is not logged in to the login page. The team page, the file list (=_files=), a file's metadata page (=_files/{uuid}/_view=) and its edit form (=_edit=) do so whether or not the object exists. The entity editor (=_entities=), the base view's fallback to the editor when a dataset has no document, and the legacy =/{dataset}= path answer =404= on a refused or missing dataset and redirect only on a dataset the visitor may read.
+- Programs authenticate with HTTP Basic on every read endpoint (=_sparql=, =_mcp=, =_shacl/_query=, the file catalog's =_query=, the file download, =/_api/datasets=, =/_api/search=), as they already can for writes. Wrong credentials get =401=. A session cookie, when present, takes precedence. A request that presents credentials concon does not accept (a =Basic= pair that does not verify, or a =Bearer= token other than the ingest token) gets =401=, even where an anonymous request would be allowed.
+- The file catalog's =_query= endpoint has the same limits as a dataset's =_sparql= (30 s, 10 000 rows, see =deployment.org=).
+- Adding a discussion note to a dataset requires being logged in and being able to read the dataset.
+- Dataset and file lists (the home page, team pages, =/_api/datasets=, a user's profile) only show what the viewer may read; the file list of a team page includes the files of sub-teams the viewer may read.
+
+* The read routes
+
+Datasets (=…/_ds/{dataset}=): =_sparql= (GET, POST), =_mcp= (GET, POST), =_query=, the base view (document, RDF dump, companion assets), =_entity/{id}= (GET, note POST), =_view?iri=…= (GET, note POST), =_shacl/_query= (GET, POST), =_entities=, =/_api/search=, =/_api/datasets=.
+
+Team files (=…/_files=): the file list, =_query= (GET, POST), the download =_files/{uuid}=, the metadata page =_files/{uuid}/_view=, the edit form =_files/{uuid}/_edit= (read check, then the write rule), and the file lists of team pages.
+
+* The cases the tests check
+
+The fixture: teams =root= → =materials= → =materials/atomistic=. Every user is a member of =root=. The datasets are owned by =materials/atomistic=, one per visibility: =team-only=, =logged-in=, =public=. The files are those of =materials/atomistic= and of =root=.
+
+| Who              | Is                                                                                   |
+|------------------+--------------------------------------------------------------------------------------|
+| anonymous        | not logged in                                                                        |
+| root-member      | a member of the root team only                                                       |
+| team-member      | a member of =materials/atomistic=                                                    |
+| parent-member    | a member of =materials=                                                              |
+| team-admin       | an admin of =materials/atomistic=                                                    |
+| parent-admin     | an admin of =materials=                                                              |
+| team-reader      | holds a role in =materials/atomistic= permitting =QueryAction= and =FileReadAction=  |
+| parent-reader    | holds the same role in =materials=                                                   |
+| team-querier     | holds a role in =materials/atomistic= permitting =QueryAction= only                  |
+| team-file-reader | holds a role in =materials/atomistic= permitting =FileReadAction= only               |
+| root-admin       | an admin of the root team                                                            |
+
+Each row below is checked twice: against =access::allows= directly, and over HTTP against every read route of that kind of object, with the answers described above. The tests parse this table (the =#+NAME: read-cases= block), so a change here is a change of the tests.
+
+#+NAME: read-cases
+| who              | action | object                              | allowed |
+|------------------+--------+-------------------------------------+---------|
+| anonymous        | read   | files materials/atomistic           | no      |
+| root-member      | read   | files materials/atomistic           | no      |
+| team-member      | read   | files materials/atomistic           | yes     |
+| parent-member    | read   | files materials/atomistic           | yes     |
+| team-admin       | read   | files materials/atomistic           | yes     |
+| parent-admin     | read   | files materials/atomistic           | yes     |
+| team-reader      | read   | files materials/atomistic           | yes     |
+| parent-reader    | read   | files materials/atomistic           | yes     |
+| team-querier     | read   | files materials/atomistic           | no      |
+| team-file-reader | read   | files materials/atomistic           | yes     |
+| root-admin       | read   | files materials/atomistic           | yes     |
+| anonymous        | read   | files root                          | no      |
+| root-member      | read   | files root                          | no      |
+| team-member      | read   | files root                          | no      |
+| parent-member    | read   | files root                          | no      |
+| team-admin       | read   | files root                          | no      |
+| parent-admin     | read   | files root                          | no      |
+| team-reader      | read   | files root                          | no      |
+| parent-reader    | read   | files root                          | no      |
+| team-querier     | read   | files root                          | no      |
+| team-file-reader | read   | files root                          | no      |
+| root-admin       | read   | files root                          | yes     |
+| anonymous        | read   | dataset materials/atomistic/team-only | no    |
+| root-member      | read   | dataset materials/atomistic/team-only | no    |
+| team-member      | read   | dataset materials/atomistic/team-only | no    |
+| parent-member    | read   | dataset materials/atomistic/team-only | no    |
+| team-admin       | read   | dataset materials/atomistic/team-only | yes   |
+| parent-admin     | read   | dataset materials/atomistic/team-only | yes   |
+| team-reader      | read   | dataset materials/atomistic/team-only | yes   |
+| parent-reader    | read   | dataset materials/atomistic/team-only | yes   |
+| team-querier     | read   | dataset materials/atomistic/team-only | yes   |
+| team-file-reader | read   | dataset materials/atomistic/team-only | no    |
+| root-admin       | read   | dataset materials/atomistic/team-only | yes   |
+| anonymous        | read   | dataset materials/atomistic/logged-in | no    |
+| root-member      | read   | dataset materials/atomistic/logged-in | yes   |
+| team-member      | read   | dataset materials/atomistic/logged-in | yes   |
+| parent-member    | read   | dataset materials/atomistic/logged-in | yes   |
+| team-admin       | read   | dataset materials/atomistic/logged-in | yes   |
+| parent-admin     | read   | dataset materials/atomistic/logged-in | yes   |
+| team-reader      | read   | dataset materials/atomistic/logged-in | yes   |
+| parent-reader    | read   | dataset materials/atomistic/logged-in | yes   |
+| team-querier     | read   | dataset materials/atomistic/logged-in | yes   |
+| team-file-reader | read   | dataset materials/atomistic/logged-in | yes   |
+| root-admin       | read   | dataset materials/atomistic/logged-in | yes   |
+| anonymous        | read   | dataset materials/atomistic/public  | yes     |
+| root-member      | read   | dataset materials/atomistic/public  | yes     |
+| team-member      | read   | dataset materials/atomistic/public  | yes     |
+| parent-member    | read   | dataset materials/atomistic/public  | yes     |
+| team-admin       | read   | dataset materials/atomistic/public  | yes     |
+| parent-admin     | read   | dataset materials/atomistic/public  | yes     |
+| team-reader      | read   | dataset materials/atomistic/public  | yes     |
+| parent-reader    | read   | dataset materials/atomistic/public  | yes     |
+| team-querier     | read   | dataset materials/atomistic/public  | yes     |
+| team-file-reader | read   | dataset materials/atomistic/public  | yes     |
+| root-admin       | read   | dataset materials/atomistic/public  | yes     |

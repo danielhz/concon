@@ -6,6 +6,8 @@ mod health;
 mod ingest;
 mod mcp;
 mod ontology;
+#[cfg(test)]
+mod read_access_tests;
 mod sparql;
 pub mod web;
 

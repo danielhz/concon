@@ -53,6 +53,8 @@ permissions can only *extend* the permissions granted by the parent, never
 *restrict* them. If a user has write access in a parent team, a subteam
 cannot reduce that to read-only.
 
+What this means for reading datasets and files — and the one exception, that membership of the root team grants nothing by itself — is stated in =access.org=.
+
 * Dataset ownership
 
 Every dataset belongs to exactly one team, linked via =mlipe:ownsDataset=.
@@ -91,7 +93,7 @@ The system defines the following actions as named individuals of type
 | =mlipe:FileDeleteAction=     | Delete files (team admins only by default) |
 
 File actions follow the same monotonic inheritance model as other
-permissions.  See =file-sharing.org= for the full file sharing design.
+permissions.  See =file-sharing.org= for the full file sharing design and =access.org= for who may read what.
 
 * Roles
 
