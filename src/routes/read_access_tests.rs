@@ -954,7 +954,11 @@ async fn unregistered_dataset_and_home_listing() {
 }
 
 /// The dispatcher's views and the routers' paths are all classified: a read
-/// route the matrix does not cover fails here.
+/// route the matrix does not cover fails here. The scan is textual: it sees a
+/// view only as a `Some("_…")` string literal in `content.rs`, and a route
+/// only as a literal `.route("…")` / `.nest_service("…")` call in
+/// `src/routes/`. Keep view names and paths as literals there (not behind a
+/// `const` or a `view_arg` match), or this test cannot see them.
 #[test]
 fn every_read_route_is_covered() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/routes");

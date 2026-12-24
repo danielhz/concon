@@ -287,8 +287,8 @@ pub fn parse_path(path: &str) -> ParsedPath {
     ParsedPath::TeamPage { team_segments }
 }
 
-/// Whether the principal is an anonymous visitor — a page answers them with
-/// the login page (whatever it is they asked for).
+/// The redirect to the login page that a browser page sends an anonymous
+/// visitor (whatever it is they asked for).
 fn login_redirect() -> Response {
     axum::response::Redirect::to("/_login").into_response()
 }
