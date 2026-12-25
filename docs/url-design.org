@@ -62,7 +62,7 @@ See =file-sharing.org= for details.
 | =/_health=          | Health check endpoint                          |
 | =/_users=           | Users list                                     |
 | =/_users/<id>=      | A user's page; the id is the =<uuid>= of the user IRI =<base_url>/_users/<uuid>=, so the IRI is its own address |
-| =/_users/<username>= | Permanent redirect (308) to =/_users/<id>=; =410 Gone= for the username of a deleted account |
+| =/_users/<username>= | For the user themself and root admins: permanent redirect (308) to =/_users/<id>=, or =410 Gone= for the username of a deleted account. For everyone else =404=, whether the name is active, reserved or unknown (the username rule, =access.org=) |
 | =/_users/<id>/_display-name= | POST: set or clear the display name (the user themself and root admins) |
 | =/_change-password= | Change password page                           |
 | =/_api/datasets=    | Dataset API (JSON; list is public, create/delete need an authorized user) |

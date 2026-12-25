@@ -174,6 +174,21 @@ pub fn is_valid_display_name(name: &str) -> bool {
     !name.is_empty()
         && name.chars().count() <= MAX_DISPLAY_NAME_LEN
         && !name.chars().any(char::is_control)
+        && !is_synthetic_label(name)
+}
+
+/// Whether `name` (trimmed) is a label concon itself shows for a person —
+/// `deleted user`, `unknown user`, `user` and `user <eight hex digits>` —
+/// and therefore may not be chosen as a display name (Daniel, 2026-12-25).
+/// Case-insensitive.
+fn is_synthetic_label(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    match lower.as_str() {
+        "deleted user" | "unknown user" | "user" => true,
+        _ => lower
+            .strip_prefix("user ")
+            .is_some_and(|rest| rest.len() == 8 && rest.chars().all(|c| c.is_ascii_hexdigit())),
+    }
 }
 
 /// Whether `name` is a well-formed team name. A team name is one segment of
@@ -245,7 +260,10 @@ pub fn mint_user_iri(base_url: &str) -> Result<NamedNode, String> {
 /// The user IRI a page id addresses under `base_url`, or `None` unless `id`
 /// is UUID-shaped — the only client-supplied value that may name a user.
 pub fn user_iri_for_id(base_url: &str, id: &str) -> Option<NamedNode> {
-    if !is_uuid(id) {
+    // Ids are minted in lowercase; an upper-case spelling names the same
+    // user.
+    let id = id.to_ascii_lowercase();
+    if !is_uuid(&id) {
         return None;
     }
     NamedNode::new(format!(
@@ -491,13 +509,12 @@ pub struct UserView {
 /// The label of a user without a display name whose username the viewer may
 /// not see: `user ` + the first eight characters of the id.
 fn neutral_label(iri: &str) -> String {
-    let local = iri
-        .trim_matches(|c| c == '<' || c == '>')
-        .rsplit('/')
-        .next()
-        .unwrap_or("");
-    let short: String = local.chars().take(8).collect();
-    format!("user {short}")
+    // Only an opaque id may be shown: for an IRI that predates the UUID
+    // scheme the last segment is the username, so the label is just `user`.
+    match user_id_of(iri.trim_matches(|c| c == '<' || c == '>')) {
+        Some(id) => format!("user {}", &id[..8]),
+        None => "user".to_string(),
+    }
 }
 
 /// The [`UserView`] of `record` (looked up by the caller; `None` when the
@@ -526,11 +543,9 @@ pub fn view_of(record: Option<&UserRecord>, iri: &str, viewer: &Viewer<'_>) -> U
         (None, Some(name)) => name.clone(),
         (None, None) => neutral_label(iri),
     };
-    let href = user_page_path(&u.iri).or_else(|| {
-        // An account whose IRI predates the UUID scheme is still reachable
-        // by name (the route answers with a redirect).
-        is_valid_username(&u.username).then(|| format!("{USERS_PATH}{}", u.username))
-    });
+    // An account whose IRI predates the UUID scheme has no id page; a link
+    // by name would spell the username out, so there is none.
+    let href = user_page_path(&u.iri);
     UserView {
         label,
         href,
@@ -633,6 +648,30 @@ pub fn create_user(
     display_name: Option<&str>,
     member_of: Option<&str>,
 ) -> Result<NamedNode, CreateUserError> {
+    create_user_with_former_iri(
+        store,
+        base_url,
+        username,
+        password_hash,
+        display_name,
+        member_of,
+        None,
+    )
+}
+
+/// [`create_user`] for a user imported from another instance's bundle: the
+/// IRI the user had there is recorded as `mlipe:formerIri` in the same
+/// transaction (when it differs from the minted one), so references in
+/// older exports still resolve.
+pub fn create_user_with_former_iri(
+    store: &Store,
+    base_url: &str,
+    username: &str,
+    password_hash: &str,
+    display_name: Option<&str>,
+    member_of: Option<&str>,
+    former_iri: Option<&NamedNode>,
+) -> Result<NamedNode, CreateUserError> {
     use CreateUserError::{Exists, Invalid, Reserved, Store as StoreErr};
     if !is_valid_username(username) {
         return Err(Invalid(format!("Invalid username '{username}'")));
@@ -704,6 +743,11 @@ pub fn create_user(
     }
     if let Some(team) = &team {
         tx.insert(QuadRef::new(team, &p_member, &user, g));
+    }
+    if let Some(former) = former_iri
+        && *former != user
+    {
+        tx.insert(QuadRef::new(&user, &mlipe("formerIri"), former, g));
     }
     tx.commit().map_err(|e| StoreErr(e.to_string()))?;
     Ok(user)
@@ -786,25 +830,32 @@ pub fn reserve_username(
 /// Set or clear a user's display name (`as:name`): `None` or an empty name
 /// removes it. Validates ([`is_valid_display_name`]); one transaction, model
 /// API only. Refused for a deleted user.
-pub fn set_display_name(store: &Store, user_iri: &str, name: Option<&str>) -> Result<(), String> {
+pub fn set_display_name(
+    store: &Store,
+    user_iri: &str,
+    name: Option<&str>,
+) -> Result<(), DisplayNameError> {
+    use DisplayNameError::{Deleted, Invalid, NotFound, Store as StoreErr};
     let iri = user_iri.trim_matches(|c| c == '<' || c == '>');
-    let user = NamedNode::new(iri).map_err(|e| format!("Invalid user IRI: {e}"))?;
+    let user = NamedNode::new(iri).map_err(|_| NotFound)?;
     let Some(record) = record_of(store, &NamedOrBlankNode::from(user.clone())) else {
-        return Err(format!("No user <{iri}>"));
+        return Err(NotFound);
     };
     if record.deleted {
-        return Err("The account was deleted".to_string());
+        return Err(Deleted);
     }
     let name = name.map(str::trim).filter(|n| !n.is_empty());
     if let Some(n) = name
         && !is_valid_display_name(n)
     {
-        return Err(format!(
-            "Invalid display name: at most {MAX_DISPLAY_NAME_LEN} characters, no control characters"
-        ));
+        return Err(Invalid(format!(
+            "Invalid display name: at most {MAX_DISPLAY_NAME_LEN} characters, no control characters, not a label concon shows itself (\"deleted user\", \"unknown user\", \"user\")"
+        )));
     }
     let p_name = activitystreams("name");
-    let mut tx = store.start_transaction().map_err(|e| e.to_string())?;
+    let mut tx = store
+        .start_transaction()
+        .map_err(|e| StoreErr(e.to_string()))?;
     let old: Vec<Quad> = tx
         .quads_for_pattern(
             Some(user.as_ref().into()),
@@ -813,7 +864,7 @@ pub fn set_display_name(store: &Store, user_iri: &str, name: Option<&str>) -> Re
             None,
         )
         .collect::<Result<_, _>>()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| StoreErr(e.to_string()))?;
     for q in &old {
         tx.remove(q);
     }
@@ -826,7 +877,30 @@ pub fn set_display_name(store: &Store, user_iri: &str, name: Option<&str>) -> Re
             GraphNameRef::DefaultGraph,
         ));
     }
-    tx.commit().map_err(|e| e.to_string())
+    tx.commit().map_err(|e| StoreErr(e.to_string()))
+}
+
+/// Why [`set_display_name`] refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisplayNameError {
+    /// The name does not pass [`is_valid_display_name`].
+    Invalid(String),
+    /// No user has this IRI.
+    NotFound,
+    /// The account was deleted.
+    Deleted,
+    /// The system store failed.
+    Store(String),
+}
+
+impl std::fmt::Display for DisplayNameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(why) | Self::Store(why) => f.write_str(why),
+            Self::NotFound => f.write_str("User not found"),
+            Self::Deleted => f.write_str("The account was deleted"),
+        }
+    }
 }
 
 /// Stored usernames that do not pass [`is_valid_username`] — accounts created
@@ -2015,7 +2089,15 @@ mod tests {
                 .count(),
             1
         );
-        for bad in ["a\nb", "\u{1b}x", &"x".repeat(MAX_DISPLAY_NAME_LEN + 1)] {
+        for bad in [
+            "a\nb",
+            "\u{1b}x",
+            &"x".repeat(MAX_DISPLAY_NAME_LEN + 1),
+            "deleted user",
+            " Unknown User ",
+            "USER",
+            "user 0b1c2d3e",
+        ] {
             assert!(
                 set_display_name(&store, u.as_str(), Some(bad)).is_err(),
                 "{bad:?}"
@@ -2110,8 +2192,8 @@ mod tests {
             "pw",
         );
         let v = view_of_iri(&store, "https://mlipe.2mia.org/users/legacy", &anon);
-        assert_eq!(v.label, "user legacy");
-        assert_eq!(v.href.as_deref(), Some("/_users/legacy"));
+        assert_eq!(v.label, "user");
+        assert_eq!(v.href, None);
         let infos = list_all_users(&store);
         assert_eq!(infos.len(), 2);
         assert_eq!(infos[0].view(&as_alice).label, "alice@example.org");

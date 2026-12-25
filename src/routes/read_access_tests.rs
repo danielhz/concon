@@ -23,7 +23,10 @@ use crate::state::AppState;
 use crate::store::{DOC_INDEX_FILE, sparql_query, sparql_update};
 
 const DOC: &str = include_str!("../../docs/access.org");
-const USERS: &str = "https://mlipe.2mia.org/users/";
+/// Placeholder prefix in the fixture text; every `<{USERS}{who}>` is replaced
+/// by [`user_iri`] once the text is built, so the fixture's users look like
+/// v3 accounts (`<base_url>/_users/<uuid>`, issue #18).
+const USERS: &str = "urn:fixture-user:";
 const TEAMS: &str = "https://mlipe.2mia.org/teams/";
 const ATOMISTIC_FILE: &str = "11111111-1111-4111-8111-111111111111";
 const ROOT_FILE: &str = "22222222-2222-4222-8222-222222222222";
@@ -160,6 +163,22 @@ impl Drop for World {
     }
 }
 
+/// The IRI of fixture user `who`: a UUID under the test base URL, derived
+/// from the name (two FNV-1a hashes fill the 16 bytes) so it is stable
+/// across calls and the tests can address a page.
+fn user_iri(who: &str) -> String {
+    let fnv = |seed: u64| {
+        who.bytes().fold(seed, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    };
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&fnv(0xcbf2_9ce4_8422_2325).to_be_bytes());
+    bytes[8..].copy_from_slice(&fnv(0x8422_2325_cbf2_9ce4).to_be_bytes());
+    let id = uuid::Builder::from_random_bytes(bytes).into_uuid();
+    format!("{}/_users/{id}", crate::state::TEST_BASE_URL)
+}
+
 fn world() -> World {
     let mut state = AppState::new().unwrap();
     let files_dir = std::env::temp_dir().join(format!("concon-access-{}", uuid::Uuid::new_v4()));
@@ -213,6 +232,10 @@ fn world() -> World {
             "#
         ));
     }
+    for u in users {
+        ttl = ttl.replace(&format!("<{USERS}{u}>"), &format!("<{}>", user_iri(u)));
+    }
+    assert!(!ttl.contains(USERS), "every fixture user has an IRI");
     ttl.push('}');
     sparql_update(&state.store_manager.system, &ttl).unwrap();
 
@@ -292,7 +315,7 @@ fn principal(who: &str) -> Principal {
     if who == "anonymous" {
         Principal::Anonymous
     } else {
-        Principal::user(&format!("{USERS}{who}"), who)
+        Principal::user(&user_iri(who), who)
     }
 }
 
@@ -303,7 +326,7 @@ fn cookie(state: &AppState, who: &str) -> Option<Cookie<'static>> {
     }
     let id = state
         .session_store
-        .create_session(who.to_string(), format!("<{USERS}{who}>"));
+        .create_session(who.to_string(), format!("<{}>", user_iri(who)));
     Some(Cookie::new("mlipe_session", id))
 }
 
@@ -941,11 +964,8 @@ async fn unregistered_dataset_and_home_listing() {
     assert!(!home.contains(">team-only</a>") && !home.contains(">logged-in</a>"));
     // A user's profile names only datasets both the profile's user and the
     // viewer may read.
-    let r = with_cookie(
-        server.get("/_users/team-admin"),
-        &cookie(state, "root-member"),
-    )
-    .await;
+    let team_admin_page = crate::auth::user_page_path(&user_iri("team-admin")).unwrap();
+    let r = with_cookie(server.get(&team_admin_page), &cookie(state, "root-member")).await;
     r.assert_status_ok();
     let body = r.text();
     assert!(

@@ -16,7 +16,7 @@
 
 use std::collections::HashSet;
 
-use oxigraph::model::{GraphNameRef, NamedNode, QuadRef};
+use oxigraph::model::NamedNode;
 use oxigraph::sparql::QueryResults;
 use oxigraph::store::Store;
 use serde::{Deserialize, Serialize};
@@ -26,7 +26,7 @@ use crate::auth::{
     is_valid_username,
 };
 use crate::migration;
-use crate::store::{MLIPE_NS, sparql_query, sparql_update};
+use crate::store::{sparql_query, sparql_update};
 
 /// The concon package version, stamped into every bundle alongside the schema
 /// version.
@@ -213,27 +213,19 @@ pub fn apply_users_import(
             .iter()
             .find(|u| u.username.trim() == name.as_str());
         let Some(rec) = rec else { continue };
-        match auth::create_user(
+        // The bundle's IRI (minted by the exporting instance) is kept as the
+        // user's former IRI, in the same transaction as the account.
+        let former = NamedNode::new(rec.iri.trim()).ok();
+        match auth::create_user_with_former_iri(
             store,
             base_url,
             &name,
             rec.password_hash.trim(),
             rec.display_name.as_deref(),
             Some(ROOT_TEAM_IRI),
+            former.as_ref(),
         ) {
-            Ok(user) => {
-                if let Ok(former) = NamedNode::new(rec.iri.trim())
-                    && former != user
-                {
-                    let _ = store.insert(QuadRef::new(
-                        &user,
-                        &NamedNode::new_unchecked(format!("{MLIPE_NS}formerIri")),
-                        &former,
-                        GraphNameRef::DefaultGraph,
-                    ));
-                }
-                added.push(name)
-            }
+            Ok(_) => added.push(name),
             Err(auth::CreateUserError::Reserved(_)) => report.reserved.push(name),
             Err(_) => report.rejected.push(name),
         }
