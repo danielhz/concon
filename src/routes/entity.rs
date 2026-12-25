@@ -424,7 +424,12 @@ fn mint_note_id() -> String {
 /// and `note_id` server-minted by [`mint_note_id`]; `note` is escaped as a
 /// string literal here and the timestamp (NOW) is taken server-side, so no
 /// client value reaches an IRI position.
-fn build_annotation_insert(subject_iri: &str, note: &str, author_iri: &str, note_id: &str) -> String {
+fn build_annotation_insert(
+    subject_iri: &str,
+    note: &str,
+    author_iri: &str,
+    note_id: &str,
+) -> String {
     debug_assert!(is_uuid(note_id), "note ids are minted by mint_note_id");
     debug_assert!(NamedNode::new(author_iri).is_ok(), "author is a user IRI");
     let body = escape_sparql_literal(note);
@@ -683,10 +688,9 @@ fn annotation_author(store: &Store, ann_iri: &str, subject_iri: &str) -> Option<
         }} LIMIT 1"#
     );
     match sparql_query_union(store, &q) {
-        Ok(QueryResults::Solutions(sols)) => sols
-            .flatten()
-            .next()
-            .map(|sol| sol.get("creator").cloned()),
+        Ok(QueryResults::Solutions(sols)) => {
+            sols.flatten().next().map(|sol| sol.get("creator").cloned())
+        }
         _ => None,
     }
 }
@@ -1395,7 +1399,12 @@ mod tests {
 
     /// The notes on `subject` as `viewer` (a username, or `None` for an
     /// anonymous visitor) sees them.
-    fn notes(store: &Store, system: &Store, subject: &str, viewer: Option<&str>) -> Vec<AnnotationRow> {
+    fn notes(
+        store: &Store,
+        system: &Store,
+        subject: &str,
+        viewer: Option<&str>,
+    ) -> Vec<AnnotationRow> {
         let iri = viewer.map(|n| user(system, n));
         annotations_of(store, system, subject, &Viewer::new(iri.as_deref(), false))
     }
@@ -1620,7 +1629,10 @@ mlips:usesFramework a owl:ObjectProperty .
 
         let rows = notes(&store, &sys, entity, None);
         assert_eq!(rows.len(), 1, "one note should be stored and read back");
-        assert_eq!(rows[0].body, note, "note text preserved through escape/store");
+        assert_eq!(
+            rows[0].body, note,
+            "note text preserved through escape/store"
+        );
         // The author is stored by IRI; an anonymous visitor sees a neutral
         // label linking to the user's page, a root admin the username.
         let alice = user(&sys, "alice");
@@ -1629,7 +1641,10 @@ mlips:usesFramework a owl:ObjectProperty .
         assert_eq!(rows[0].creator_href, auth::user_page_path(&alice));
         assert!(!rows[0].creator_deleted);
         assert_eq!(notes_as_admin(&store, &sys, entity)[0].creator, "alice");
-        assert_eq!(notes(&store, &sys, entity, Some("alice"))[0].creator, "alice");
+        assert_eq!(
+            notes(&store, &sys, entity, Some("alice"))[0].creator,
+            "alice"
+        );
         assert!(!rows[0].created.is_empty(), "NOW() stamped a created time");
         // The anchor comes from the STRUUID-minted annotation IRI, and the
         // body is also served as rendered Markdown (newline → <br>, quotes
@@ -1654,7 +1669,12 @@ mlips:usesFramework a owl:ObjectProperty .
         let term = "https://w3id.org/mlips#Hyperparameter";
         sparql_update(
             &store,
-            &build_annotation_insert(term, "a note on a class", &user(&sys, "bob"), &mint_note_id()),
+            &build_annotation_insert(
+                term,
+                "a note on a class",
+                &user(&sys, "bob"),
+                &mint_note_id(),
+            ),
         )
         .expect("insert on term");
         let rows = notes_as_admin(&store, &sys, term);
@@ -1694,7 +1714,7 @@ mlips:usesFramework a owl:ObjectProperty .
         let state = AppState::new().unwrap();
         state.store_manager.create_dataset("t/d").unwrap();
         let store = state.store_manager.get_dataset("t/d").unwrap();
-        let sys = &state.store_manager.system;
+        let sys = state.store_manager.system.clone();
         let subject = "https://w3id.org/mlips#Method";
         let too_long = "x".repeat(MAX_NOTE_BYTES + 1);
         let resp = add_annotation_iri(
@@ -2119,7 +2139,7 @@ mlips:usesFramework a owl:ObjectProperty .
         let state = AppState::new().unwrap();
         state.store_manager.create_dataset("t/d").unwrap();
         let store = state.store_manager.get_dataset("t/d").unwrap();
-        let sys = &state.store_manager.system;
+        let sys = state.store_manager.system.clone();
         sparql_update(
             &store,
             &build_annotation_insert(subject, text, &user(&sys, author), &mint_note_id()),
@@ -2171,7 +2191,7 @@ mlips:usesFramework a owl:ObjectProperty .
         let subject = "https://w3id.org/mlips#Method";
         let (state, id) = state_with_note(subject, "alice", "first *draft*");
         let store = state.store_manager.get_dataset("t/d").unwrap();
-        let sys = &state.store_manager.system;
+        let sys = state.store_manager.system.clone();
         let before = notes(&store, &sys, subject, Some("alice")).remove(0);
         assert!(before.editable);
         assert!(before.modified.is_none());
@@ -2246,7 +2266,7 @@ mlips:usesFramework a owl:ObjectProperty .
         let subject = "https://w3id.org/mlips#Method";
         let (state, id) = state_with_note(subject, "alice", "alice's note");
         let store = state.store_manager.get_dataset("t/d").unwrap();
-        let sys = &state.store_manager.system;
+        let sys = state.store_manager.system.clone();
         for (user, action, expected) in [
             (
                 Some("bob"),
@@ -2291,7 +2311,6 @@ mlips:usesFramework a owl:ObjectProperty .
         let other = "https://w3id.org/mlips#Other";
         let (state, id) = state_with_note(subject, "alice", "on Method");
         let store = state.store_manager.get_dataset("t/d").unwrap();
-        let sys = &state.store_manager.system;
         for bad in [
             "0b1c2d3e-4f50-4617-8899-aabbccddeeff",
             "",
@@ -2369,10 +2388,15 @@ mlips:usesFramework a owl:ObjectProperty .
         let subject = "https://w3id.org/mlips#Method";
         let (state, id) = state_with_note(subject, "alice", "to delete");
         let store = state.store_manager.get_dataset("t/d").unwrap();
-        let sys = &state.store_manager.system;
+        let sys = state.store_manager.system.clone();
         sparql_update(
             &store,
-            &build_annotation_insert(subject, "alice keeps", &user(&sys, "alice"), &mint_note_id()),
+            &build_annotation_insert(
+                subject,
+                "alice keeps",
+                &user(&sys, "alice"),
+                &mint_note_id(),
+            ),
         )
         .unwrap();
         sparql_update(
@@ -2440,7 +2464,7 @@ mlips:usesFramework a owl:ObjectProperty .
         let subject = "https://w3id.org/mlips#Method";
         let (state, id) = state_with_note(subject, "alice", "short");
         let store = state.store_manager.get_dataset("t/d").unwrap();
-        let sys = &state.store_manager.system;
+        let sys = state.store_manager.system.clone();
 
         let too_long = "x".repeat(MAX_NOTE_BYTES + 1);
         let resp = mutate_annotation(
@@ -2502,21 +2526,28 @@ mlips:usesFramework a owl:ObjectProperty .
     async fn notes_of_a_deleted_author_are_frozen() {
         let subject = "https://w3id.org/mlips#Method";
         let (state, id) = state_with_note(subject, "alice", "by alice");
-        let sys = &state.store_manager.system;
+        let sys = state.store_manager.system.clone();
         let store = state.store_manager.get_dataset("t/d").unwrap();
-        let alice_iri = user(sys, "alice");
+        let alice_iri = user(&sys, "alice");
         let stale = Principal::user(&alice_iri, "alice");
-        assert!(notes(&store, sys, subject, Some("alice"))[0].editable);
+        assert!(notes(&store, &sys, subject, Some("alice"))[0].editable);
 
-        auth::delete_user(sys, &alice_iri).unwrap();
+        auth::delete_user(&sys, &alice_iri).unwrap();
         for viewer in [None, Some("alice"), Some("bob")] {
-            let row = notes(&store, sys, subject, viewer).remove(0);
+            let row = notes(&store, &sys, subject, viewer).remove(0);
             assert_eq!(row.creator, "deleted user", "{viewer:?}");
             assert!(row.creator_href.is_none() && row.creator_deleted);
             assert!(!row.editable, "{viewer:?}");
         }
-        assert_eq!(notes_as_admin(&store, sys, subject)[0].creator, "deleted user");
-        for p in [&stale, &who(sys, Some("bob")), &Principal::user("https://kg.example.org/_users/x", "alice")] {
+        assert_eq!(
+            notes_as_admin(&store, &sys, subject)[0].creator,
+            "deleted user"
+        );
+        for p in [
+            &stale,
+            &who(&sys, Some("bob")),
+            &Principal::user("https://kg.example.org/_users/x", "alice"),
+        ] {
             let resp = mutate_annotation(
                 &state,
                 &store,
@@ -2530,7 +2561,7 @@ mlips:usesFramework a owl:ObjectProperty .
             .await;
             assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{p:?}");
         }
-        assert_eq!(notes(&store, sys, subject, None)[0].body, "by alice");
+        assert_eq!(notes(&store, &sys, subject, None)[0].body, "by alice");
         assert_eq!(note_quad_count(&store, &id), 5);
     }
 
@@ -2579,7 +2610,7 @@ mlips:usesFramework a owl:ObjectProperty .
         let state = AppState::new().unwrap();
         state.store_manager.create_dataset("t/d").unwrap();
         let store = state.store_manager.get_dataset("t/d").unwrap();
-        let sys = &state.store_manager.system;
+        let sys = state.store_manager.system.clone();
         let subject = "https://w3id.org/mlips/entity/kumar2025";
         let resp = add_annotation_iri(
             &state,
@@ -2611,7 +2642,7 @@ mlips:usesFramework a owl:ObjectProperty .
         let state = AppState::new().unwrap();
         state.store_manager.create_dataset("t/d").unwrap();
         let store = state.store_manager.get_dataset("t/d").unwrap();
-        let sys = &state.store_manager.system;
+        let sys = state.store_manager.system.clone();
         let subject = "https://w3id.org/mlips/entity/kumar2025";
         let resp = add_annotation_iri(
             &state,

@@ -59,7 +59,10 @@ fn main() {
 
     let version = migration::get_schema_version(&store);
     println!("Current schema version: {}", version);
-    println!("Target schema version:  {}", migration::CURRENT_SCHEMA_VERSION);
+    println!(
+        "Target schema version:  {}",
+        migration::CURRENT_SCHEMA_VERSION
+    );
     println!("Base URL:               {base_url}");
 
     if rebase {

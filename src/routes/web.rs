@@ -786,33 +786,32 @@ async fn user_profile(
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
 
-    let html = match tmpl
-        .render(minijinja::context! {
-            username => session.map(|s| s.username),
-            is_admin => admin,
-            profile => view,
-            profile_iri => user.iri,
-            display_name => user.display_name,
-            can_edit_name => can_edit_name && name_action.is_some(),
-            name_action => name_action,
-            teams => teams.iter().map(|t| minijinja::context! {
-                name => t.name,
-                is_admin => admin_team_iris.contains(&&t.iri),
-            }).collect::<Vec<_>>(),
-            datasets => datasets.iter().map(|qualified| {
-                let (team_prefix, short_name) = match qualified.rsplit_once('/') {
-                    Some((team, name)) => {
-                        let prefix = if team == "root" { String::new() } else { format!("/{}", team) };
-                        (prefix, name.to_string())
-                    }
-                    None => (String::new(), qualified.clone()),
-                };
-                minijinja::context! {
-                    name => short_name,
-                    url => format!("{}/_ds/{}/_query", team_prefix, short_name),
+    let html = match tmpl.render(minijinja::context! {
+        username => session.map(|s| s.username),
+        is_admin => admin,
+        profile => view,
+        profile_iri => user.iri,
+        display_name => user.display_name,
+        can_edit_name => can_edit_name && name_action.is_some(),
+        name_action => name_action,
+        teams => teams.iter().map(|t| minijinja::context! {
+            name => t.name,
+            is_admin => admin_team_iris.contains(&&t.iri),
+        }).collect::<Vec<_>>(),
+        datasets => datasets.iter().map(|qualified| {
+            let (team_prefix, short_name) = match qualified.rsplit_once('/') {
+                Some((team, name)) => {
+                    let prefix = if team == "root" { String::new() } else { format!("/{}", team) };
+                    (prefix, name.to_string())
                 }
-            }).collect::<Vec<_>>(),
-        }) {
+                None => (String::new(), qualified.clone()),
+            };
+            minijinja::context! {
+                name => short_name,
+                url => format!("{}/_ds/{}/_query", team_prefix, short_name),
+            }
+        }).collect::<Vec<_>>(),
+    }) {
         Ok(h) => h,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
@@ -1082,8 +1081,7 @@ async fn admin_import_users(
                     .into_iter()
                     .map(|u| u.username)
                     .collect();
-                let reserved: HashSet<String> =
-                    auth::reserved_usernames(sys).into_iter().collect();
+                let reserved: HashSet<String> = auth::reserved_usernames(sys).into_iter().collect();
                 let target_v = crate::migration::get_schema_version(sys);
                 let report = if dry_run {
                     migrate_io::plan_users_import(&bundle, &existing, &reserved, target_v)
@@ -2062,7 +2060,10 @@ mod tests {
         page.assert_status(StatusCode::PERMANENT_REDIRECT);
         let location = page.headers()["location"].to_str().unwrap().to_string();
         assert!(location.starts_with("/_users/"), "{location}");
-        assert!(crate::store::is_uuid(&location["/_users/".len()..]), "{location}");
+        assert!(
+            crate::store::is_uuid(&location["/_users/".len()..]),
+            "{location}"
+        );
         server.get(&location).await.assert_status_ok();
     }
 
@@ -2421,19 +2422,32 @@ mod tests {
         let r = anon.get(&format!("/_users/{id}")).await;
         r.assert_status_ok();
         let page = r.text().replace("&#x2f;", "/");
-        assert!(page.contains(&format!(r#"<h1 class="user-label">user {}</h1>"#, &id[..8])), "{page}");
+        assert!(
+            page.contains(&format!(r#"<h1 class="user-label">user {}</h1>"#, &id[..8])),
+            "{page}"
+        );
         assert!(!page.contains("alice@example.org"), "{page}");
         assert!(!page.contains("display-name-form"), "{page}");
         // Bob's page shows his display name to everyone.
-        let page = anon.get(&format!("/_users/{bob_id}")).await.text().replace("&#x2f;", "/");
-        assert!(page.contains(r#"<h1 class="user-label">Bob B.</h1>"#), "{page}");
+        let page = anon
+            .get(&format!("/_users/{bob_id}"))
+            .await
+            .text()
+            .replace("&#x2f;", "/");
+        assert!(
+            page.contains(r#"<h1 class="user-label">Bob B.</h1>"#),
+            "{page}"
+        );
         assert!(!page.contains("bob@example.org"), "{page}");
 
         // As the root admin: the username and the form.
         let r = server.get(&format!("/_users/{id}")).await;
         r.assert_status_ok();
         let page = r.text().replace("&#x2f;", "/");
-        assert!(page.contains(r#"<h1 class="user-label">alice@example.org</h1>"#), "{page}");
+        assert!(
+            page.contains(r#"<h1 class="user-label">alice@example.org</h1>"#),
+            "{page}"
+        );
         assert!(page.contains(r#"<code>alice@example.org</code>"#), "{page}");
         assert!(page.contains("display-name-form"), "{page}");
 
@@ -2444,33 +2458,68 @@ mod tests {
             .form(&[("username", "alice@example.org"), ("password", "pw")])
             .await
             .assert_status(StatusCode::SEE_OTHER);
-        let page = as_alice.get(&format!("/_users/{id}")).await.text().replace("&#x2f;", "/");
-        assert!(page.contains(r#"<code>alice@example.org</code>"#) && page.contains("display-name-form"), "{page}");
+        let page = as_alice
+            .get(&format!("/_users/{id}"))
+            .await
+            .text()
+            .replace("&#x2f;", "/");
+        assert!(
+            page.contains(r#"<code>alice@example.org</code>"#)
+                && page.contains("display-name-form"),
+            "{page}"
+        );
         let as_bob = server_for(state.clone());
         as_bob
             .post("/_login")
             .form(&[("username", "bob@example.org"), ("password", "pw")])
             .await
             .assert_status(StatusCode::SEE_OTHER);
-        let page = as_bob.get(&format!("/_users/{id}")).await.text().replace("&#x2f;", "/");
-        assert!(!page.contains("alice@example.org") && !page.contains("display-name-form"), "{page}");
+        let page = as_bob
+            .get(&format!("/_users/{id}"))
+            .await
+            .text()
+            .replace("&#x2f;", "/");
+        assert!(
+            !page.contains("alice@example.org") && !page.contains("display-name-form"),
+            "{page}"
+        );
 
         // The users list: labels for everyone, usernames for root admins.
         let list = anon.get("/_users").await.text().replace("&#x2f;", "/");
-        assert!(list.contains(&format!(r#"<a href="/_users/{id}">user {}</a>"#, &id[..8])), "{list}");
-        assert!(list.contains(&format!(r#"<a href="/_users/{bob_id}">Bob B.</a>"#)), "{list}");
+        assert!(
+            list.contains(&format!(r#"<a href="/_users/{id}">user {}</a>"#, &id[..8])),
+            "{list}"
+        );
+        assert!(
+            list.contains(&format!(r#"<a href="/_users/{bob_id}">Bob B.</a>"#)),
+            "{list}"
+        );
         assert!(!list.contains("@example.org"), "{list}");
         assert!(!list.contains("<th>Username</th>"), "{list}");
         let list = server.get("/_users").await.text().replace("&#x2f;", "/");
-        assert!(list.contains("<th>Username</th>") && list.contains(r#"<td class="user-username">alice@example.org</td>"#), "{list}");
+        assert!(
+            list.contains("<th>Username</th>")
+                && list.contains(r#"<td class="user-username">alice@example.org</td>"#),
+            "{list}"
+        );
         // Bob: no username column; Alice by neutral label; his own row by
         // his username (he may see his own), as the rule says.
         let list = as_bob.get("/_users").await.text().replace("&#x2f;", "/");
         assert!(!list.contains("alice@example.org"), "{list}");
         assert!(!list.contains("<th>Username</th>"), "{list}");
-        assert!(list.contains(&format!(r#"<a href="/_users/{bob_id}">Bob B.</a>"#)), "{list}");
-        let page = as_bob.get(&format!("/_users/{bob_id}")).await.text().replace("&#x2f;", "/");
-        assert!(page.contains(r#"<code>bob@example.org</code>"#) && page.contains("display-name-form"), "{page}");
+        assert!(
+            list.contains(&format!(r#"<a href="/_users/{bob_id}">Bob B.</a>"#)),
+            "{list}"
+        );
+        let page = as_bob
+            .get(&format!("/_users/{bob_id}"))
+            .await
+            .text()
+            .replace("&#x2f;", "/");
+        assert!(
+            page.contains(r#"<code>bob@example.org</code>"#) && page.contains("display-name-form"),
+            "{page}"
+        );
     }
 
     /// The display name: set by the user and by a root admin (and cleared),
@@ -2480,21 +2529,47 @@ mod tests {
     async fn display_name_is_set_by_self_and_root_admin() {
         let state = setup_state();
         let sys = &state.store_manager.system;
-        let alice = crate::auth::create_user(sys, &state.base_url, "alice@example.org", &crate::auth::hash_password("pw"), None, None).unwrap();
-        let bob = crate::auth::create_user(sys, &state.base_url, "bob@example.org", &crate::auth::hash_password("pw"), None, None).unwrap();
+        let alice = crate::auth::create_user(
+            sys,
+            &state.base_url,
+            "alice@example.org",
+            &crate::auth::hash_password("pw"),
+            None,
+            None,
+        )
+        .unwrap();
+        let bob = crate::auth::create_user(
+            sys,
+            &state.base_url,
+            "bob@example.org",
+            &crate::auth::hash_password("pw"),
+            None,
+            None,
+        )
+        .unwrap();
         let id = crate::auth::user_id_of(alice.as_str()).unwrap();
         let bob_id = crate::auth::user_id_of(bob.as_str()).unwrap();
         let action = format!("/_users/{id}/_display-name");
-        let name_of = || crate::auth::user_by_iri(sys, alice.as_str()).unwrap().display_name;
+        let name_of = || {
+            crate::auth::user_by_iri(sys, alice.as_str())
+                .unwrap()
+                .display_name
+        };
 
         let anon = TestServer::new(create_router(state.clone()));
-        let r = anon.post(&action).form(&[("display_name", "Mallory")]).await;
+        let r = anon
+            .post(&action)
+            .form(&[("display_name", "Mallory")])
+            .await;
         r.assert_status(StatusCode::SEE_OTHER);
         assert_eq!(r.headers()["location"], "/_login");
         assert_eq!(name_of(), None);
 
         let as_bob = server_for(state.clone());
-        as_bob.post("/_login").form(&[("username", "bob@example.org"), ("password", "pw")]).await;
+        as_bob
+            .post("/_login")
+            .form(&[("username", "bob@example.org"), ("password", "pw")])
+            .await;
         as_bob
             .post(&action)
             .form(&[("display_name", "Mallory")])
@@ -2503,15 +2578,32 @@ mod tests {
         assert_eq!(name_of(), None);
 
         let as_alice = server_for(state.clone());
-        as_alice.post("/_login").form(&[("username", "alice@example.org"), ("password", "pw")]).await;
-        let r = as_alice.post(&action).form(&[("display_name", "  Alice Liddell ")]).await;
+        as_alice
+            .post("/_login")
+            .form(&[("username", "alice@example.org"), ("password", "pw")])
+            .await;
+        let r = as_alice
+            .post(&action)
+            .form(&[("display_name", "  Alice Liddell ")])
+            .await;
         r.assert_status(StatusCode::SEE_OTHER);
         assert_eq!(r.headers()["location"], format!("/_users/{id}"));
         assert_eq!(name_of().as_deref(), Some("Alice Liddell"));
         // Shown to everyone now, and pre-filled in her form.
-        let page = anon.get(&format!("/_users/{id}")).await.text().replace("&#x2f;", "/");
-        assert!(page.contains(r#"<h1 class="user-label">Alice Liddell</h1>"#), "{page}");
-        let page = as_alice.get(&format!("/_users/{id}")).await.text().replace("&#x2f;", "/");
+        let page = anon
+            .get(&format!("/_users/{id}"))
+            .await
+            .text()
+            .replace("&#x2f;", "/");
+        assert!(
+            page.contains(r#"<h1 class="user-label">Alice Liddell</h1>"#),
+            "{page}"
+        );
+        let page = as_alice
+            .get(&format!("/_users/{id}"))
+            .await
+            .text()
+            .replace("&#x2f;", "/");
         assert!(page.contains(r#"value="Alice Liddell""#), "{page}");
         // Invalid: control characters / too long → 400, unchanged.
         as_alice
@@ -2521,7 +2613,10 @@ mod tests {
             .assert_status(StatusCode::BAD_REQUEST);
         as_alice
             .post(&action)
-            .form(&[("display_name", &"x".repeat(crate::auth::MAX_DISPLAY_NAME_LEN + 1))])
+            .form(&[(
+                "display_name",
+                &"x".repeat(crate::auth::MAX_DISPLAY_NAME_LEN + 1),
+            )])
             .await
             .assert_status(StatusCode::BAD_REQUEST);
         assert_eq!(name_of().as_deref(), Some("Alice Liddell"));
@@ -2529,16 +2624,30 @@ mod tests {
         // The root admin changes and clears it; Bob's too.
         let admin = server_for(state.clone());
         login(&admin).await;
-        admin.post(&action).form(&[("display_name", "A. Liddell")]).await.assert_status(StatusCode::SEE_OTHER);
+        admin
+            .post(&action)
+            .form(&[("display_name", "A. Liddell")])
+            .await
+            .assert_status(StatusCode::SEE_OTHER);
         assert_eq!(name_of().as_deref(), Some("A. Liddell"));
-        admin.post(&action).form(&[("display_name", "")]).await.assert_status(StatusCode::SEE_OTHER);
+        admin
+            .post(&action)
+            .form(&[("display_name", "")])
+            .await
+            .assert_status(StatusCode::SEE_OTHER);
         assert_eq!(name_of(), None);
         admin
             .post(&format!("/_users/{bob_id}/_display-name"))
             .form(&[("display_name", "Bob")])
             .await
             .assert_status(StatusCode::SEE_OTHER);
-        assert_eq!(crate::auth::user_by_iri(sys, bob.as_str()).unwrap().display_name.as_deref(), Some("Bob"));
+        assert_eq!(
+            crate::auth::user_by_iri(sys, bob.as_str())
+                .unwrap()
+                .display_name
+                .as_deref(),
+            Some("Bob")
+        );
         admin
             .post("/_users/00000000-0000-4000-8000-000000000000/_display-name")
             .form(&[("display_name", "x")])
@@ -2581,8 +2690,12 @@ mod tests {
             .await
             .assert_status(StatusCode::SEE_OTHER);
         let anon = TestServer::new(create_router(state.clone()));
-        anon.get(&format!("/_users/{id}")).await.assert_status(StatusCode::GONE);
-        anon.get("/_users/carol@example.org").await.assert_status(StatusCode::GONE);
+        anon.get(&format!("/_users/{id}"))
+            .await
+            .assert_status(StatusCode::GONE);
+        anon.get("/_users/carol@example.org")
+            .await
+            .assert_status(StatusCode::GONE);
         let r = server
             .post("/_admin/users/new")
             .form(&[("username", "carol@example.org"), ("password", "pw")])
@@ -2595,16 +2708,30 @@ mod tests {
             .form(&[("username", "carol@example.org"), ("password", "pw")])
             .await;
         r.assert_status_ok(); // the login form again, not a session
-        let page = server.get("/_admin/users").await.text().replace("&#x2f;", "/");
-        assert!(page.contains("Reserved usernames") && page.contains("<code>carol@example.org</code>"), "{page}");
-        assert!(!page.contains(&format!(r#"href="/_users/{id}""#)), "not listed as a user: {page}");
+        let page = server
+            .get("/_admin/users")
+            .await
+            .text()
+            .replace("&#x2f;", "/");
+        assert!(
+            page.contains("Reserved usernames") && page.contains("<code>carol@example.org</code>"),
+            "{page}"
+        );
+        assert!(
+            !page.contains(&format!(r#"href="/_users/{id}""#)),
+            "not listed as a user: {page}"
+        );
         // Deleting a reserved name again is a no-op redirect.
         server
             .post("/_admin/users/delete")
             .form(&[("username", "carol@example.org")])
             .await
             .assert_status(StatusCode::SEE_OTHER);
-        assert!(crate::auth::user_by_username(sys, "carol@example.org").unwrap().deleted);
+        assert!(
+            crate::auth::user_by_username(sys, "carol@example.org")
+                .unwrap()
+                .deleted
+        );
         // The import refuses it too (dry run and apply).
         let bundle = crate::migrate_io::UsersBundle::new(
             3,
@@ -2627,9 +2754,16 @@ mod tests {
             let r = server.post("/_admin/users/import").multipart(form).await;
             r.assert_status_ok();
             let page = r.text().replace("&#x2f;", "/");
-            assert!(page.contains("Refused (reserved):</strong> carol@example.org"), "{page}");
+            assert!(
+                page.contains("Refused (reserved):</strong> carol@example.org"),
+                "{page}"
+            );
         }
-        assert!(crate::auth::user_by_username(sys, "carol@example.org").unwrap().deleted);
+        assert!(
+            crate::auth::user_by_username(sys, "carol@example.org")
+                .unwrap()
+                .deleted
+        );
     }
 
     /// Team members are shown by label; the username column only to root
@@ -2639,15 +2773,39 @@ mod tests {
         let state = setup_state();
         let sys = &state.store_manager.system;
         let root = format!("<{}>", crate::auth::ROOT_TEAM_IRI);
-        crate::auth::create_user(sys, &state.base_url, "dana@example.org", &crate::auth::hash_password("pw"), Some("Dana"), Some(&root)).unwrap();
-        let erin = crate::auth::create_user(sys, &state.base_url, "erin@example.org", &crate::auth::hash_password("pw"), None, Some(&root)).unwrap();
+        crate::auth::create_user(
+            sys,
+            &state.base_url,
+            "dana@example.org",
+            &crate::auth::hash_password("pw"),
+            Some("Dana"),
+            Some(&root),
+        )
+        .unwrap();
+        let erin = crate::auth::create_user(
+            sys,
+            &state.base_url,
+            "erin@example.org",
+            &crate::auth::hash_password("pw"),
+            None,
+            Some(&root),
+        )
+        .unwrap();
         let erin_id = crate::auth::user_id_of(erin.as_str()).unwrap();
         let server = server_for(state.clone());
         login(&server).await;
         let page = server.get("/").await.text().replace("&#x2f;", "/");
         assert!(page.contains("<th>Name</th><th>Username</th>"), "{page}");
-        assert!(page.contains(r#"<td class="user-username">erin@example.org</td>"#), "{page}");
-        assert!(page.contains(&format!(r#"<a href="/_users/{erin_id}">erin@example.org</a>"#)), "admin sees the username as label: {page}");
+        assert!(
+            page.contains(r#"<td class="user-username">erin@example.org</td>"#),
+            "{page}"
+        );
+        assert!(
+            page.contains(&format!(
+                r#"<a href="/_users/{erin_id}">erin@example.org</a>"#
+            )),
+            "admin sees the username as label: {page}"
+        );
         assert!(page.contains(">Dana</a>"), "{page}");
         // Self-deletion is refused.
         server

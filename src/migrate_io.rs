@@ -737,8 +737,15 @@ mod tests {
         // The imported user got a fresh IRI under the target's base URL, the
         // bundle's IRI as its former IRI, and its display name.
         let rec = auth::user_by_username(&target, "alice").unwrap();
-        assert!(rec.iri.starts_with("https://kg.example.org/_users/"), "{}", rec.iri);
-        assert_eq!(rec.former_iris, vec!["https://mlipe.2mia.org/users/alice".to_string()]);
+        assert!(
+            rec.iri.starts_with("https://kg.example.org/_users/"),
+            "{}",
+            rec.iri
+        );
+        assert_eq!(
+            rec.former_iris,
+            vec!["https://mlipe.2mia.org/users/alice".to_string()]
+        );
         assert_eq!(rec.display_name.as_deref(), Some("Alice L."));
         // Re-import is idempotent (all now existing → skipped).
         let existing2: HashSet<String> = after.users.iter().map(|u| u.username.clone()).collect();
@@ -746,7 +753,14 @@ mod tests {
         assert!(r2.to_add.is_empty());
         assert_eq!(export_users(&target).users.len(), 1);
         // Without the reserved set, the store itself still refuses the name.
-        let r3 = apply_users_import(&target, BASE, &b, &existing2, &HashSet::new(), b.schema_version);
+        let r3 = apply_users_import(
+            &target,
+            BASE,
+            &b,
+            &existing2,
+            &HashSet::new(),
+            b.schema_version,
+        );
         assert_eq!(r3.reserved, vec!["bob"]);
     }
 

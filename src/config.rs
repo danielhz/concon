@@ -124,8 +124,9 @@ impl Config {
     /// Parse a configuration file; unlike [`load_or_create`] it never writes
     /// one. For the maintenance binaries, which must not invent a config.
     pub fn load_from(path: &str) -> Result<Config, String> {
-        let contents = std::fs::read_to_string(path)
-            .map_err(|e| format!("Cannot read {path}: {e}. Run this from the application directory."))?;
+        let contents = std::fs::read_to_string(path).map_err(|e| {
+            format!("Cannot read {path}: {e}. Run this from the application directory.")
+        })?;
         toml::from_str(&contents).map_err(|e| format!("Failed to parse {path}: {e}"))
     }
 }
@@ -295,7 +296,10 @@ mod tests {
         "#;
         let cfg: Config = toml::from_str(minimal).unwrap();
         let err = cfg.base_url().unwrap_err();
-        assert!(err.contains("base_url = \"https://kg.example.org\""), "{err}");
+        assert!(
+            err.contains("base_url = \"https://kg.example.org\""),
+            "{err}"
+        );
         assert_eq!(err, super::BASE_URL_MISSING);
 
         let dev = minimal.replace("port = 3000", "port = 3000\nsecure_cookies = false");
@@ -312,7 +316,14 @@ mod tests {
         let cfg: Config = toml::from_str(&prod).unwrap();
         assert_eq!(cfg.base_url().unwrap(), "https://kg.example.org");
 
-        for bad in ["kg.example.org", "ftp://x", "https://", "https://x/?a=1", "https://x#f", "https://a b"] {
+        for bad in [
+            "kg.example.org",
+            "ftp://x",
+            "https://",
+            "https://x/?a=1",
+            "https://x#f",
+            "https://a b",
+        ] {
             assert!(super::normalize_base_url(bad).is_err(), "{bad}");
         }
         assert_eq!(

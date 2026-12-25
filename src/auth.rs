@@ -239,8 +239,7 @@ impl std::error::Error for CreateTeamError {}
 /// of their page (issue #18).
 pub fn mint_user_iri(base_url: &str) -> Result<NamedNode, String> {
     let base = base_url.trim_end_matches('/');
-    NamedNode::new(format!("{base}{USERS_PATH}{}", uuid::Uuid::new_v4()))
-        .map_err(|e| e.to_string())
+    NamedNode::new(format!("{base}{USERS_PATH}{}", uuid::Uuid::new_v4())).map_err(|e| e.to_string())
 }
 
 /// The user IRI a page id addresses under `base_url`, or `None` unless `id`
@@ -249,7 +248,11 @@ pub fn user_iri_for_id(base_url: &str, id: &str) -> Option<NamedNode> {
     if !is_uuid(id) {
         return None;
     }
-    NamedNode::new(format!("{}{USERS_PATH}{id}", base_url.trim_end_matches('/'))).ok()
+    NamedNode::new(format!(
+        "{}{USERS_PATH}{id}",
+        base_url.trim_end_matches('/')
+    ))
+    .ok()
 }
 
 /// The page path (`/_users/<uuid>`) of a user IRI minted by concon; `None`
@@ -359,8 +362,8 @@ fn record_of(store: &Store, node: &NamedOrBlankNode) -> Option<UserRecord> {
             GraphNameRef::DefaultGraph,
         ))
         .unwrap_or(false);
-    let display_name = literal_object(store, node, &activitystreams("name"))
-        .filter(|n| !n.trim().is_empty());
+    let display_name =
+        literal_object(store, node, &activitystreams("name")).filter(|n| !n.trim().is_empty());
     let mut former_iris: Vec<String> = store
         .quads_for_pattern(
             Some(node.as_ref()),
@@ -376,7 +379,10 @@ fn record_of(store: &Store, node: &NamedOrBlankNode) -> Option<UserRecord> {
         .collect();
     former_iris.sort();
     Some(UserRecord {
-        iri: node.to_string().trim_matches(|c| c == '<' || c == '>').to_string(),
+        iri: node
+            .to_string()
+            .trim_matches(|c| c == '<' || c == '>')
+            .to_string(),
         username,
         display_name,
         deleted,
@@ -414,7 +420,12 @@ pub fn users_not_under(store: &Store, base_url: &str) -> Vec<String> {
     let mut iris: Vec<String> = store
         .quads_for_pattern(None, Some(mlipe("username").as_ref()), None, None)
         .filter_map(Result::ok)
-        .map(|q| q.subject.to_string().trim_matches(|c| c == '<' || c == '>').to_string())
+        .map(|q| {
+            q.subject
+                .to_string()
+                .trim_matches(|c| c == '<' || c == '>')
+                .to_string()
+        })
         .filter(|iri| !iri.starts_with(&prefix))
         .collect();
     iris.sort();
@@ -669,7 +680,12 @@ pub fn create_user(
         .collect();
     if let Some(holder) = holders.first() {
         let reserved = tx
-            .contains(QuadRef::new(holder.as_ref(), rdf_type, c_deleted.as_ref(), g))
+            .contains(QuadRef::new(
+                holder.as_ref(),
+                rdf_type,
+                c_deleted.as_ref(),
+                g,
+            ))
             .unwrap_or(false);
         return Err(if reserved {
             Reserved(format!(
@@ -747,7 +763,11 @@ pub fn delete_user(store: &Store, user_iri: &str) -> Result<(), String> {
 /// which meets note authors whose account no longer exists. If any record
 /// (active or deleted) already holds the name, it is returned unchanged.
 /// Returns the record's IRI.
-pub fn reserve_username(store: &Store, base_url: &str, username: &str) -> Result<NamedNode, String> {
+pub fn reserve_username(
+    store: &Store,
+    base_url: &str,
+    username: &str,
+) -> Result<NamedNode, String> {
     if let Some(existing) = user_by_username(store, username) {
         return NamedNode::new(existing.iri).map_err(|e| e.to_string());
     }
@@ -799,7 +819,12 @@ pub fn set_display_name(store: &Store, user_iri: &str, name: Option<&str>) -> Re
     }
     if let Some(n) = name {
         let lit = Literal::new_simple_literal(n);
-        tx.insert(QuadRef::new(&user, &p_name, &lit, GraphNameRef::DefaultGraph));
+        tx.insert(QuadRef::new(
+            &user,
+            &p_name,
+            &lit,
+            GraphNameRef::DefaultGraph,
+        ));
     }
     tx.commit().map_err(|e| e.to_string())
 }
@@ -1695,12 +1720,12 @@ mod tests {
                 .expect("under the base URL");
             assert!(is_uuid(id), "{id}");
             assert_eq!(id, id.to_lowercase());
-            assert_eq!(user_page_path(iri.as_str()).unwrap(), format!("/_users/{id}"));
-            assert_eq!(user_id_of(iri.as_str()).unwrap(), id);
             assert_eq!(
-                user_iri_for_id(BASE, id).unwrap().as_str(),
-                iri.as_str()
+                user_page_path(iri.as_str()).unwrap(),
+                format!("/_users/{id}")
             );
+            assert_eq!(user_id_of(iri.as_str()).unwrap(), id);
+            assert_eq!(user_iri_for_id(BASE, id).unwrap().as_str(), iri.as_str());
         }
         assert!(user_page_path("https://mlipe.2mia.org/users/alice").is_none());
         assert!(user_page_path("https://kg.example.org/_users/alice").is_none());
@@ -1820,7 +1845,10 @@ mod tests {
             create_user(&store, BASE, "ok", &hash, Some("a\u{7}b"), None),
             Err(CreateUserError::Invalid(_))
         ));
-        assert!(user_by_username(&store, "ok").is_none(), "nothing half-written");
+        assert!(
+            user_by_username(&store, "ok").is_none(),
+            "nothing half-written"
+        );
 
         let user = create_user(
             &store,
@@ -1871,8 +1899,15 @@ mod tests {
     fn update_and_delete_user() {
         let store = Store::new().unwrap();
         let root = format!("<{ROOT_TEAM_IRI}>");
-        let user = create_user(&store, BASE, "alice", &hash_password("one"), Some("Alice"), Some(&root))
-            .unwrap();
+        let user = create_user(
+            &store,
+            BASE,
+            "alice",
+            &hash_password("one"),
+            Some("Alice"),
+            Some(&root),
+        )
+        .unwrap();
         // Also an admin role pointing at the user.
         let has_admin = mlipe("hasAdmin");
         let root_node = NamedNode::new(ROOT_TEAM_IRI).unwrap();
@@ -1925,9 +1960,7 @@ mod tests {
                 .count(),
             3
         );
-        assert!(
-            literal_object(&store, &user.clone().into(), &mlipe("deletedAt")).is_some()
-        );
+        assert!(literal_object(&store, &user.clone().into(), &mlipe("deletedAt")).is_some());
         assert_eq!(reserved_usernames(&store), vec!["alice".to_string()]);
         assert!(matches!(
             create_user(&store, BASE, "alice", &hash_password("x"), None, None),
@@ -1968,7 +2001,10 @@ mod tests {
         assert_eq!(user_by_iri(&store, u.as_str()).unwrap().display_name, None);
         set_display_name(&store, u.as_str(), Some(" Alice Liddell ")).unwrap();
         assert_eq!(
-            user_by_iri(&store, u.as_str()).unwrap().display_name.as_deref(),
+            user_by_iri(&store, u.as_str())
+                .unwrap()
+                .display_name
+                .as_deref(),
             Some("Alice Liddell")
         );
         set_display_name(&store, &format!("<{}>", u.as_str()), Some("Ada")).unwrap();
@@ -1980,10 +2016,16 @@ mod tests {
             1
         );
         for bad in ["a\nb", "\u{1b}x", &"x".repeat(MAX_DISPLAY_NAME_LEN + 1)] {
-            assert!(set_display_name(&store, u.as_str(), Some(bad)).is_err(), "{bad:?}");
+            assert!(
+                set_display_name(&store, u.as_str(), Some(bad)).is_err(),
+                "{bad:?}"
+            );
         }
         assert_eq!(
-            user_by_iri(&store, u.as_str()).unwrap().display_name.as_deref(),
+            user_by_iri(&store, u.as_str())
+                .unwrap()
+                .display_name
+                .as_deref(),
             Some("Ada")
         );
         set_display_name(&store, u.as_str(), Some("  ")).unwrap();
@@ -2021,7 +2063,10 @@ mod tests {
         assert_eq!(v.username, None);
         assert_eq!(v.href.as_deref(), user_page_path(alice).as_deref());
         assert!(!v.deleted);
-        assert_eq!(view_of_iri(&store, alice, &as_bob).label, format!("user {short}"));
+        assert_eq!(
+            view_of_iri(&store, alice, &as_bob).label,
+            format!("user {short}")
+        );
         let v = view_of_iri(&store, alice, &as_alice);
         assert_eq!(v.label, "alice@example.org");
         assert_eq!(v.username.as_deref(), Some("alice@example.org"));
@@ -2041,14 +2086,29 @@ mod tests {
 
         delete_user(&store, bob).unwrap();
         let v = view_of_iri(&store, bob, &anon);
-        assert_eq!((v.label.as_str(), v.href, v.deleted), ("deleted user", None, true));
-        assert_eq!(view_of_iri(&store, bob, &admin).username.as_deref(), Some("bob@example.org"));
+        assert_eq!(
+            (v.label.as_str(), v.href, v.deleted),
+            ("deleted user", None, true)
+        );
+        assert_eq!(
+            view_of_iri(&store, bob, &admin).username.as_deref(),
+            Some("bob@example.org")
+        );
 
-        let v = view_of_iri(&store, "https://kg.example.org/_users/00000000-0000-4000-8000-000000000000", &admin);
+        let v = view_of_iri(
+            &store,
+            "https://kg.example.org/_users/00000000-0000-4000-8000-000000000000",
+            &admin,
+        );
         assert_eq!((v.label.as_str(), v.href), ("unknown user", None));
 
         // A legacy IRI (pre-v3 fixture) is linked by name.
-        insert_legacy_user(&store, "https://mlipe.2mia.org/users/legacy", "legacy", "pw");
+        insert_legacy_user(
+            &store,
+            "https://mlipe.2mia.org/users/legacy",
+            "legacy",
+            "pw",
+        );
         let v = view_of_iri(&store, "https://mlipe.2mia.org/users/legacy", &anon);
         assert_eq!(v.label, "user legacy");
         assert_eq!(v.href.as_deref(), Some("/_users/legacy"));
