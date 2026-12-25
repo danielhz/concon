@@ -35,38 +35,56 @@ filename and all other metadata are recorded in the catalog dataset.
 
 * File metadata
 
-Each uploaded file is described by the following properties in the team's
-catalog dataset:
+Each uploaded file is a =mlipe:File= in the team's catalog dataset, named =https://mlipe.2mia.org/files/<uuid>=. The file id is the UUID in its canonical form (32 lowercase hexadecimal digits in five hyphenated groups); a URL whose file segment is anything else answers 404 before the catalog or the disk is consulted. The record carries:
 
-| Property              | Description                      | Editable |
-|-----------------------+----------------------------------+----------|
-| =mlipe:fileName=      | Original filename from upload    | No       |
-| =mlipe:fileTitle=     | Title of the paper               | Yes      |
-| =mlipe:fileAuthors=   | Author list                      | Yes      |
-| =mlipe:fileYear=      | Publication year                 | Yes      |
-| =mlipe:fileDOI=       | DOI of the paper                 | Yes      |
-| =mlipe:fileSize=      | File size in bytes               | No       |
-| =mlipe:mimeType=      | MIME type (=application/pdf=)    | No       |
+| Property              | Description                                 | Editable |
+|-----------------------+---------------------------------------------+----------|
+| =mlipe:fileName=      | Original filename from upload               | No       |
+| =mlipe:fileSize=      | File size in bytes (=xsd:integer=)          | No       |
+| =mlipe:mimeType=      | MIME type (=application/pdf=)               | No       |
 | =mlipe:uploadedBy=    | IRI of the user who uploaded (=<base_url>/_users/<uuid>=, see =deployment.org=, "User identity") | No       |
-| =mlipe:uploadedAt=    | Upload timestamp (xsd:dateTime)  | No       |
+| =mlipe:uploadedAt=    | Upload timestamp (=xsd:dateTime=)           | No       |
+| =dcterms:title=       | Title of the paper                          | Yes      |
+| =dcterms:creator=     | Author list                                 | Yes      |
+| =dcterms:date=        | Publication year                            | Yes      |
+| =bibo:doi=            | DOI of the paper                            | Yes      |
+| =dcterms:abstract=    | Abstract                                    | Yes      |
+| =dcterms:isPartOf=    | Journal or venue                            | Yes      |
+| =bibo:volume=         | Volume                                      | Yes      |
+| =bibo:issue=          | Issue                                       | Yes      |
+| =bibo:pages=          | Pages                                       | Yes      |
+| =dcterms:publisher=   | Publisher                                   | Yes      |
+| =bibo:issn=           | ISSN                                        | Yes      |
+| =dcterms:identifier=  | arXiv identifier                            | Yes      |
+| =dcterms:subject=     | Keywords                                    | Yes      |
+| =mlipe:affiliation=   | Affiliations                                | Yes      |
+| =bibo:cites=          | Cited works, as =https://doi.org/<doi>= IRIs | No       |
+
+The editable fields are plain strings, filled in on upload by GROBID when it is configured (=[grobid]= in the config) and edited on the file's =_edit= page. The record is read and written through the RDF model API (typed literals and IRIs), never by building SPARQL text from a value, so a title, an abstract or a file name may hold line breaks, quotes, backslashes and any Unicode character: it is stored and shown as entered. Each change — the upload record, the GROBID result (fields and references together), an edit, a delete — is one transaction. A field without a value is not stored (there are no empty literals); an empty literal written by an earlier version is read as no value. The edit form replaces every editable field with what it submits, so a field left empty on the form is removed. An upload must be a PDF: its content must start with =%PDF-=, whatever the file name or the form say; anything else is refused with 400.
 
 Example catalog entry:
 
 #+begin_src turtle
 @prefix mlipe: <https://mlipe.2mia.org/ontology#> .
+@prefix dcterms: <http://purl.org/dc/terms/> .
+@prefix bibo: <http://purl.org/ontology/bibo/> .
 @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
 
 <https://mlipe.2mia.org/files/7c9e6679-7425-40de-944b-e07fc1f90ae7>
     a mlipe:File ;
     mlipe:fileName "mlip-review-2026.pdf" ;
-    mlipe:fileTitle "A Review of Machine Learned Interatomic Potentials" ;
-    mlipe:fileAuthors "Smith, J.; Doe, A." ;
-    mlipe:fileYear "2026" ;
-    mlipe:fileDOI "10.1234/example.2026.001" ;
-    mlipe:fileSize 2048000 ;
+    mlipe:fileSize "2048000"^^xsd:integer ;
     mlipe:mimeType "application/pdf" ;
     mlipe:uploadedBy <https://kg.example.org/_users/3f1c9b2e-6d4a-4c0e-9a7b-2e8f5d1c0a44> ;
-    mlipe:uploadedAt "2026-03-31T10:00:00Z"^^xsd:dateTime .
+    mlipe:uploadedAt "2026-03-31T10:00:00+00:00"^^xsd:dateTime ;
+    dcterms:title "A Review of Machine Learned Interatomic Potentials" ;
+    dcterms:creator "Smith, J.; Doe, A." ;
+    dcterms:date "2026" ;
+    bibo:doi "10.1234/example.2026.001" ;
+    dcterms:abstract """First paragraph.
+
+Second paragraph.""" ;
+    bibo:cites <https://doi.org/10.1000/182> .
 #+end_src
 
 * Catalog dataset

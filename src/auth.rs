@@ -162,7 +162,7 @@ pub fn is_valid_username(u: &str) -> bool {
         && !u.starts_with('.')
         && u.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '@'))
-        && !is_uuid(u)
+        && !is_uuid(&u.to_ascii_lowercase())
 }
 
 /// Whether `name` may be stored as a display name: non-empty once trimmed,

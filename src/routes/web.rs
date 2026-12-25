@@ -9,9 +9,10 @@ use tower_cookies::Cookies;
 
 use crate::access::{self, Action, DatasetRead, Object, Principal};
 use crate::auth;
+use crate::catalog;
 use crate::migrate_io;
 use crate::state::AppState;
-use crate::store::{is_uuid, is_valid_dataset_name, is_valid_name_segment, sparql_update};
+use crate::store::{is_uuid, is_valid_dataset_name, is_valid_name_segment};
 
 const SESSION_COOKIE: &str = "mlipe_session";
 
@@ -1488,6 +1489,11 @@ async fn upload_file(
         Some(d) if !d.is_empty() => d,
         _ => return (StatusCode::BAD_REQUEST, "No file provided").into_response(),
     };
+    // Only PDFs are stored: the content must carry the PDF signature,
+    // whatever the form or the file name claims.
+    if !data.starts_with(b"%PDF-") {
+        return (StatusCode::BAD_REQUEST, "Not a PDF file").into_response();
+    }
 
     if team_path.is_empty() {
         team_path = "root".to_string();
@@ -1511,7 +1517,7 @@ async fn upload_file(
         }
     };
 
-    let file_size = data.len();
+    let file_size = data.len() as u64;
     let uuid = uuid::Uuid::new_v4().to_string();
 
     // Save file to disk
@@ -1533,10 +1539,12 @@ async fn upload_file(
             .into_response();
     }
 
-    // Insert metadata into catalog
+    // Record the file in the catalog (model API, one transaction; the file
+    // name is data). A file that could not be recorded is not kept.
     let catalog = match files.catalog_or_create(&state) {
         Ok(c) => c,
         Err(e) => {
+            let _ = std::fs::remove_file(&file_path_on_disk);
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Failed to open catalog: {}", e),
@@ -1544,43 +1552,15 @@ async fn upload_file(
                 .into_response();
         }
     };
-
-    let now = chrono::Utc::now().to_rfc3339();
-    let user_iri = session.user_iri.trim_matches(|c| c == '<' || c == '>');
-    let file_name_escaped = file_name.replace('"', r#"\""#);
-
-    let insert = format!(
-        r#"
-        PREFIX mlipe: <https://mlipe.2mia.org/ontology#>
-        PREFIX dcterms: <http://purl.org/dc/terms/>
-        PREFIX bibo: <http://purl.org/ontology/bibo/>
-        PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
-        INSERT DATA {{
-            <https://mlipe.2mia.org/files/{uuid}> a mlipe:File ;
-                mlipe:fileName "{file_name_escaped}" ;
-                dcterms:title "" ;
-                dcterms:creator "" ;
-                dcterms:date "" ;
-                bibo:doi "" ;
-                dcterms:abstract "" ;
-                dcterms:isPartOf "" ;
-                bibo:volume "" ;
-                bibo:issue "" ;
-                bibo:pages "" ;
-                dcterms:publisher "" ;
-                bibo:issn "" ;
-                dcterms:identifier "" ;
-                dcterms:subject "" ;
-                mlipe:affiliation "" ;
-                mlipe:fileSize {file_size} ;
-                mlipe:mimeType "application/pdf" ;
-                mlipe:uploadedBy <{user_iri}> ;
-                mlipe:uploadedAt "{now}"^^xsd:dateTime .
-        }}
-        "#,
-    );
-
-    if let Err(e) = sparql_update(&catalog, &insert) {
+    if let Err(e) = catalog::insert_file(
+        &catalog,
+        &uuid,
+        &file_name,
+        file_size,
+        &session.user_iri,
+        chrono::Utc::now(),
+    ) {
+        let _ = std::fs::remove_file(&file_path_on_disk);
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed to insert metadata: {}", e),
@@ -1603,88 +1583,20 @@ async fn upload_file(
                     tracing::info!("GROBID: no metadata extracted for {}", uuid_clone);
                     return;
                 }
-
-                let esc = |s: &str| s.replace('\\', "\\\\").replace('"', r#"\""#);
-                let file_iri = format!("https://mlipe.2mia.org/files/{}", uuid_clone);
-
-                let update = format!(
-                    r#"
-                    PREFIX dcterms: <http://purl.org/dc/terms/>
-                    PREFIX bibo: <http://purl.org/ontology/bibo/>
-                    PREFIX mlipe: <https://mlipe.2mia.org/ontology#>
-                    DELETE {{
-                        <{file_iri}> dcterms:title ?t ; dcterms:creator ?a ; dcterms:date ?y ;
-                                     bibo:doi ?d ; dcterms:abstract ?ab ; dcterms:isPartOf ?j ;
-                                     bibo:volume ?v ; bibo:issue ?is ; bibo:pages ?p ;
-                                     dcterms:publisher ?pb ; bibo:issn ?issn ;
-                                     dcterms:identifier ?ax ; dcterms:subject ?kw ;
-                                     mlipe:affiliation ?af .
-                    }}
-                    INSERT {{
-                        <{file_iri}> dcterms:title "{title}" ; dcterms:creator "{authors}" ;
-                                     dcterms:date "{year}" ; bibo:doi "{doi}" ;
-                                     dcterms:abstract "{abstract_text}" ;
-                                     dcterms:isPartOf "{journal}" ;
-                                     bibo:volume "{volume}" ; bibo:issue "{issue}" ;
-                                     bibo:pages "{pages}" ; dcterms:publisher "{publisher}" ;
-                                     bibo:issn "{issn}" ; dcterms:identifier "{arxiv_id}" ;
-                                     dcterms:subject "{keywords}" ;
-                                     mlipe:affiliation "{affiliations}" .
-                    }}
-                    WHERE {{
-                        OPTIONAL {{ <{file_iri}> dcterms:title ?t }}
-                        OPTIONAL {{ <{file_iri}> dcterms:creator ?a }}
-                        OPTIONAL {{ <{file_iri}> dcterms:date ?y }}
-                        OPTIONAL {{ <{file_iri}> bibo:doi ?d }}
-                        OPTIONAL {{ <{file_iri}> dcterms:abstract ?ab }}
-                        OPTIONAL {{ <{file_iri}> dcterms:isPartOf ?j }}
-                        OPTIONAL {{ <{file_iri}> bibo:volume ?v }}
-                        OPTIONAL {{ <{file_iri}> bibo:issue ?is }}
-                        OPTIONAL {{ <{file_iri}> bibo:pages ?p }}
-                        OPTIONAL {{ <{file_iri}> dcterms:publisher ?pb }}
-                        OPTIONAL {{ <{file_iri}> bibo:issn ?issn }}
-                        OPTIONAL {{ <{file_iri}> dcterms:identifier ?ax }}
-                        OPTIONAL {{ <{file_iri}> dcterms:subject ?kw }}
-                        OPTIONAL {{ <{file_iri}> mlipe:affiliation ?af }}
-                    }}
-                    "#,
-                    title = esc(&meta.title),
-                    authors = esc(&meta.authors),
-                    year = esc(&meta.year),
-                    doi = esc(&meta.doi),
-                    abstract_text = esc(&meta.abstract_text),
-                    journal = esc(&meta.journal),
-                    volume = esc(&meta.volume),
-                    issue = esc(&meta.issue),
-                    pages = esc(&meta.pages),
-                    publisher = esc(&meta.publisher),
-                    issn = esc(&meta.issn),
-                    arxiv_id = esc(&meta.arxiv_id),
-                    keywords = esc(&meta.keywords),
-                    affiliations = esc(&meta.affiliations),
-                );
-
-                match sparql_update(&catalog_clone, &update) {
+                // The extracted text is data: the fields and the references
+                // are written through the model API in one transaction.
+                match catalog::replace_metadata(
+                    &catalog_clone,
+                    &uuid_clone,
+                    &catalog::FileMetadata::from(&meta),
+                    &meta.references,
+                ) {
                     Ok(()) => tracing::info!(
                         "GROBID: extracted metadata for {}: '{}'",
                         uuid_clone,
                         meta.title
                     ),
                     Err(e) => tracing::warn!("GROBID: failed to update metadata: {}", e),
-                }
-
-                // Store references as bibo:cites
-                for ref_doi in &meta.references {
-                    let ref_escaped = esc(ref_doi);
-                    let ref_insert = format!(
-                        r#"
-                        PREFIX bibo: <http://purl.org/ontology/bibo/>
-                        INSERT DATA {{
-                            <{file_iri}> bibo:cites <https://doi.org/{ref_escaped}> .
-                        }}
-                        "#,
-                    );
-                    let _ = sparql_update(&catalog_clone, &ref_insert);
                 }
             }
             Err(e) => {

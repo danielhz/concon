@@ -122,17 +122,13 @@ pub const ANNOTATIONS_GRAPH: &str = "https://w3id.org/mlips/graph/annotations";
 /// before schema version 3 it was the username as a literal).
 pub const DCTERMS_CREATOR: &str = "http://purl.org/dc/terms/creator";
 
-/// Whether `s` has the shape of a UUID (`8-4-4-4-12` hex digits), as minted
-/// by `uuid::Uuid::new_v4().to_string()` for notes and users. The only
-/// client-supplied value that may name a note or a user page is one that
-/// passes this check.
+/// Whether `s` is a UUID in its canonical form (`8-4-4-4-12` lowercase hex
+/// digits), exactly as `uuid::Uuid::new_v4().to_string()` mints ids for
+/// notes, users and files. The only client-supplied value that may name one
+/// of them is a string that passes this check; callers that want to accept
+/// an upper-case spelling lowercase it first.
 pub fn is_uuid(s: &str) -> bool {
-    let groups: Vec<&str> = s.split('-').collect();
-    groups.len() == 5
-        && groups
-            .iter()
-            .zip([8usize, 4, 4, 4, 12])
-            .all(|(g, len)| g.len() == len && g.chars().all(|c| c.is_ascii_hexdigit()))
+    s.len() == 36 && uuid::Uuid::try_parse(s).is_ok_and(|u| u.hyphenated().to_string() == s)
 }
 
 /// Upper bound on the length of one dataset/team name segment.

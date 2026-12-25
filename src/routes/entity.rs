@@ -2170,7 +2170,7 @@ mlips:usesFramework a owl:ObjectProperty .
     #[test]
     fn uuid_shape_is_checked_strictly() {
         assert!(is_uuid("0b1c2d3e-4f50-4617-8899-aabbccddeeff"));
-        assert!(is_uuid("0B1C2D3E-4F50-4617-8899-AABBCCDDEEFF"));
+        assert!(!is_uuid("0B1C2D3E-4F50-4617-8899-AABBCCDDEEFF")); // canonical form only
         assert!(!is_uuid(""));
         assert!(!is_uuid("0b1c2d3e-4f50-4617-8899-aabbccddeef")); // short
         assert!(!is_uuid("0b1c2d3e-4f50-4617-8899-aabbccddeefg")); // non-hex
