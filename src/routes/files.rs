@@ -5,18 +5,21 @@
 //! dispatcher in `content.rs` obtains the grant and answers a refused read
 //! exactly like a missing team (404, or the login page for an anonymous
 //! visitor of a browser page).
+//!
+//! A file's record is read and written through `catalog` (issue #21): a
+//! file id from the URL is a UUID or the file is not found, and no request
+//! value reaches SPARQL text.
 
 use axum::body::Body;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use oxigraph::sparql::QueryResults;
 use oxigraph::store::Store;
-use serde::Deserialize;
 
 use crate::access::{self, Action, Object, Principal, TeamFiles, TeamFilesWrite};
-use crate::auth;
+use crate::catalog::{self, CatalogError, FileMetadata, FileRecord};
 use crate::state::AppState;
-use crate::store::{sparql_query, sparql_update};
+use crate::store::sparql_query;
 
 /// Browse the files of a team (`…/_files`).
 pub async fn files_browse(
@@ -91,31 +94,84 @@ pub async fn file_download(state: &AppState, files: &TeamFiles, file_id: &str) -
     let Some(catalog) = files.catalog() else {
         return access::not_found();
     };
-    let Some(meta) = get_file_all_metadata(catalog, file_id) else {
+    let Some(record) = catalog::read_file(catalog, file_id) else {
         return access::not_found();
     };
     let Some(file_path) = files.file_path(state, file_id) else {
         return access::not_found();
     };
-    let original_name = if meta.file_name.is_empty() {
+    let original_name = if record.file_name.is_empty() {
         format!("{file_id}.pdf")
     } else {
-        meta.file_name
+        record.file_name
     };
 
     match tokio::fs::read(&file_path).await {
         Ok(data) => {
             let mut headers = HeaderMap::new();
-            headers.insert(header::CONTENT_TYPE, "application/pdf".parse().unwrap());
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(catalog::PDF_MIME_TYPE),
+            );
             headers.insert(
                 header::CONTENT_DISPOSITION,
-                format!("attachment; filename=\"{}\"", original_name)
-                    .parse()
-                    .unwrap(),
+                content_disposition(&original_name),
             );
             (headers, Body::from(data)).into_response()
         }
         Err(_) => access::not_found(),
+    }
+}
+
+/// The `Content-Disposition` of an attachment named `name`: an ASCII
+/// stand-in in `filename=` and the exact name, percent-encoded, in
+/// `filename*=` (RFC 6266), so any stored file name — quotes, line breaks,
+/// non-ASCII — gives a valid header and a browser saves it under its name.
+fn content_disposition(name: &str) -> HeaderValue {
+    let fallback: String = name
+        .chars()
+        .map(|c| match c {
+            ' ' => c,
+            '"' | '\\' => '_',
+            c if c.is_ascii_graphic() => c,
+            _ => '_',
+        })
+        .collect();
+    let mut encoded = String::with_capacity(name.len());
+    for b in name.bytes() {
+        // RFC 5987 attr-char: no percent-encoding needed.
+        if b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b) {
+            encoded.push(b as char);
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    HeaderValue::from_str(&format!(
+        "attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}"
+    ))
+    .expect("the header is ASCII without control characters")
+}
+
+/// The template values of a file record: its id, name and metadata fields.
+fn record_context(file_id: &str, record: &FileRecord) -> minijinja::Value {
+    let m = &record.metadata;
+    minijinja::context! {
+        file_id => file_id,
+        file_name => record.file_name,
+        title => m.title,
+        authors => m.authors,
+        year => m.year,
+        doi => m.doi,
+        abstract_text => m.abstract_text,
+        journal => m.journal,
+        volume => m.volume,
+        issue => m.issue,
+        pages => m.pages,
+        publisher => m.publisher,
+        issn => m.issn,
+        arxiv_id => m.arxiv_id,
+        keywords => m.keywords,
+        affiliations => m.affiliations,
     }
 }
 
@@ -131,8 +187,7 @@ pub async fn file_view(
     let team_path = files.team_path();
     let not_found = || (StatusCode::NOT_FOUND, "Not found".to_string());
     let catalog = files.catalog().ok_or_else(not_found)?;
-    let meta = get_file_all_metadata(catalog, file_id).ok_or_else(not_found)?;
-    let references = get_file_references(catalog, file_id);
+    let record = catalog::read_file(catalog, file_id).ok_or_else(not_found)?;
     let can_edit = access::allows(
         system,
         principal,
@@ -151,24 +206,9 @@ pub async fn file_view(
             is_admin => principal.is_root_admin(system),
             team_path => team_path,
             team_url_prefix => team_url_prefix,
-            file_id => file_id,
-            file_name => meta.file_name,
-            title => meta.title,
-            authors => meta.authors,
-            year => meta.year,
-            doi => meta.doi,
-            abstract_text => meta.abstract_text,
-            journal => meta.journal,
-            volume => meta.volume,
-            issue => meta.issue,
-            pages => meta.pages,
-            publisher => meta.publisher,
-            issn => meta.issn,
-            arxiv_id => meta.arxiv_id,
-            keywords => meta.keywords,
-            affiliations => meta.affiliations,
-            references => references,
+            references => record.references,
             can_edit => can_edit,
+            ..record_context(file_id, &record)
         })
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
@@ -185,7 +225,7 @@ pub async fn file_edit_form(
 ) -> Result<Html<String>, (StatusCode, String)> {
     let not_found = || (StatusCode::NOT_FOUND, "Not found".to_string());
     let catalog = files.catalog().ok_or_else(not_found)?;
-    let meta = get_file_all_metadata(catalog, file_id).ok_or_else(not_found)?;
+    let record = catalog::read_file(catalog, file_id).ok_or_else(not_found)?;
 
     let tmpl = state
         .templates
@@ -197,277 +237,68 @@ pub async fn file_edit_form(
             username => principal.username(),
             team_path => files.team_path(),
             team_url_prefix => team_url_prefix,
-            file_id => file_id,
-            file_name => meta.file_name,
-            title => meta.title,
-            authors => meta.authors,
-            year => meta.year,
-            doi => meta.doi,
-            abstract_text => meta.abstract_text,
-            journal => meta.journal,
-            volume => meta.volume,
-            issue => meta.issue,
-            pages => meta.pages,
-            publisher => meta.publisher,
-            issn => meta.issn,
-            arxiv_id => meta.arxiv_id,
-            keywords => meta.keywords,
-            affiliations => meta.affiliations,
+            ..record_context(file_id, &record)
         })
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     Ok(Html(html))
 }
 
-#[derive(Deserialize, Default)]
-pub struct FileEditForm {
-    pub title: String,
-    pub authors: String,
-    pub year: String,
-    pub doi: String,
-    pub abstract_text: String,
-    pub journal: String,
-    pub volume: String,
-    pub issue: String,
-    pub pages: String,
-    pub publisher: String,
-    pub issn: String,
-    pub arxiv_id: String,
-    pub keywords: String,
-    pub affiliations: String,
-}
-
-/// Submit the metadata edit form (`…/_files/{uuid}/_edit`, POST).
+/// Submit the metadata edit form (`…/_files/{uuid}/_edit`, POST): the
+/// submitted fields replace the file's metadata, in one transaction. A file
+/// id that is not a UUID, or not in the catalog, is not found.
 pub async fn file_edit_submit(
     files: &TeamFilesWrite,
     team_url_prefix: &str,
     file_id: &str,
-    form: FileEditForm,
+    form: FileMetadata,
 ) -> Response {
     let Some(catalog) = files.catalog() else {
         return access::not_found();
     };
-    if !crate::store::is_valid_name_segment(file_id) {
-        return access::not_found();
-    }
-
-    let file_iri = format!("https://mlipe.2mia.org/files/{}", file_id);
-
-    // Escape all string fields
-    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', r#"\""#);
-    let title = esc(&form.title);
-    let authors = esc(&form.authors);
-    let doi = esc(&form.doi);
-    let abstract_text = esc(&form.abstract_text);
-    let journal = esc(&form.journal);
-    let volume = esc(&form.volume);
-    let issue = esc(&form.issue);
-    let pages = esc(&form.pages);
-    let publisher = esc(&form.publisher);
-    let issn = esc(&form.issn);
-    let arxiv_id = esc(&form.arxiv_id);
-    let keywords = esc(&form.keywords);
-    let affiliations = esc(&form.affiliations);
-    let year = esc(&form.year);
-
-    let update = format!(
-        r#"
-        PREFIX dcterms: <http://purl.org/dc/terms/>
-        PREFIX bibo: <http://purl.org/ontology/bibo/>
-        PREFIX mlipe: <https://mlipe.2mia.org/ontology#>
-        DELETE {{
-            <{file_iri}> dcterms:title ?t ; dcterms:creator ?a ; dcterms:date ?y ;
-                         bibo:doi ?d ; dcterms:abstract ?ab ; dcterms:isPartOf ?j ;
-                         bibo:volume ?v ; bibo:issue ?is ; bibo:pages ?p ;
-                         dcterms:publisher ?pb ; bibo:issn ?issn ;
-                         dcterms:identifier ?ax ; dcterms:subject ?kw ;
-                         mlipe:affiliation ?af .
-        }}
-        INSERT {{
-            <{file_iri}> dcterms:title "{title}" ; dcterms:creator "{authors}" ;
-                         dcterms:date "{year}" ; bibo:doi "{doi}" ;
-                         dcterms:abstract "{abstract_text}" ;
-                         dcterms:isPartOf "{journal}" ;
-                         bibo:volume "{volume}" ; bibo:issue "{issue}" ;
-                         bibo:pages "{pages}" ; dcterms:publisher "{publisher}" ;
-                         bibo:issn "{issn}" ; dcterms:identifier "{arxiv_id}" ;
-                         dcterms:subject "{keywords}" ;
-                         mlipe:affiliation "{affiliations}" .
-        }}
-        WHERE {{
-            OPTIONAL {{ <{file_iri}> dcterms:title ?t }}
-            OPTIONAL {{ <{file_iri}> dcterms:creator ?a }}
-            OPTIONAL {{ <{file_iri}> dcterms:date ?y }}
-            OPTIONAL {{ <{file_iri}> bibo:doi ?d }}
-            OPTIONAL {{ <{file_iri}> dcterms:abstract ?ab }}
-            OPTIONAL {{ <{file_iri}> dcterms:isPartOf ?j }}
-            OPTIONAL {{ <{file_iri}> bibo:volume ?v }}
-            OPTIONAL {{ <{file_iri}> bibo:issue ?is }}
-            OPTIONAL {{ <{file_iri}> bibo:pages ?p }}
-            OPTIONAL {{ <{file_iri}> dcterms:publisher ?pb }}
-            OPTIONAL {{ <{file_iri}> bibo:issn ?issn }}
-            OPTIONAL {{ <{file_iri}> dcterms:identifier ?ax }}
-            OPTIONAL {{ <{file_iri}> dcterms:subject ?kw }}
-            OPTIONAL {{ <{file_iri}> mlipe:affiliation ?af }}
-        }}
-        "#,
-    );
-
-    if let Err(e) = sparql_update(catalog, &update) {
-        return (
+    match catalog::replace_metadata(catalog, file_id, &form, &[]) {
+        Ok(()) => Redirect::to(&format!("{}/_files", team_url_prefix)).into_response(),
+        Err(CatalogError::NotFound) => access::not_found(),
+        Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to update: {}", e),
+            format!("Failed to update: {e}"),
         )
-            .into_response();
+            .into_response(),
     }
-
-    Redirect::to(&format!("{}/_files", team_url_prefix)).into_response()
 }
 
-/// Delete a file (`…/_files/{uuid}/_delete`, POST): its catalog entry and
-/// the file on disk.
+/// Delete a file (`…/_files/{uuid}/_delete`, POST): its catalog entry (one
+/// transaction) and then the file on disk. A file the catalog does not list
+/// is not found.
 pub async fn file_delete(
     state: &AppState,
     files: &TeamFilesWrite,
     team_url_prefix: &str,
     file_id: &str,
 ) -> Response {
-    let Some(file_path) = files.file_path(state, file_id) else {
+    let (Some(catalog), Some(file_path)) = (files.catalog(), files.file_path(state, file_id))
+    else {
         return access::not_found();
     };
-    if let Some(catalog) = files.catalog() {
-        let file_iri = format!("https://mlipe.2mia.org/files/{}", file_id);
-        let delete = format!(
-            r#"
-            PREFIX mlipe: <https://mlipe.2mia.org/ontology#>
-            DELETE WHERE {{
-                <{file_iri}> ?p ?o .
-            }}
-            "#,
-        );
-        let _ = sparql_update(catalog, &delete);
+    match catalog::delete_file(catalog, file_id) {
+        Ok(()) => {}
+        Err(CatalogError::NotFound) => return access::not_found(),
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to delete: {e}"),
+            )
+                .into_response();
+        }
     }
-    let _ = std::fs::remove_file(&file_path);
+    if let Err(e) = std::fs::remove_file(&file_path) {
+        tracing::warn!("Deleted the record of {file_id} but not its file: {e}");
+    }
 
     Redirect::to(&format!("{}/_files", team_url_prefix)).into_response()
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────
-
-struct FileMeta {
-    file_name: String,
-    title: String,
-    authors: String,
-    year: String,
-    doi: String,
-    abstract_text: String,
-    journal: String,
-    volume: String,
-    issue: String,
-    pages: String,
-    publisher: String,
-    issn: String,
-    arxiv_id: String,
-    keywords: String,
-    affiliations: String,
-}
-
-/// The catalog entry of `file_id`, or `None` when the catalog has no
-/// `mlipe:File` with that id (or the id could not be one).
-fn get_file_all_metadata(catalog: &Store, file_id: &str) -> Option<FileMeta> {
-    if !crate::store::is_valid_name_segment(file_id) {
-        return None;
-    }
-    let file_iri = format!("https://mlipe.2mia.org/files/{}", file_id);
-
-    let query = format!(
-        r#"
-        PREFIX mlipe: <https://mlipe.2mia.org/ontology#>
-        PREFIX dcterms: <http://purl.org/dc/terms/>
-        PREFIX bibo: <http://purl.org/ontology/bibo/>
-        SELECT ?fileName ?title ?authors ?year ?doi ?abstract ?journal
-               ?volume ?issue ?pages ?publisher ?issn ?arxivId ?keywords ?affiliations
-        WHERE {{
-            <{file_iri}> a mlipe:File .
-            OPTIONAL {{ <{file_iri}> mlipe:fileName ?fileName }}
-            OPTIONAL {{ <{file_iri}> dcterms:title ?title }}
-            OPTIONAL {{ <{file_iri}> dcterms:creator ?authors }}
-            OPTIONAL {{ <{file_iri}> dcterms:date ?year }}
-            OPTIONAL {{ <{file_iri}> bibo:doi ?doi }}
-            OPTIONAL {{ <{file_iri}> dcterms:abstract ?abstract }}
-            OPTIONAL {{ <{file_iri}> dcterms:isPartOf ?journal }}
-            OPTIONAL {{ <{file_iri}> bibo:volume ?volume }}
-            OPTIONAL {{ <{file_iri}> bibo:issue ?issue }}
-            OPTIONAL {{ <{file_iri}> bibo:pages ?pages }}
-            OPTIONAL {{ <{file_iri}> dcterms:publisher ?publisher }}
-            OPTIONAL {{ <{file_iri}> bibo:issn ?issn }}
-            OPTIONAL {{ <{file_iri}> dcterms:identifier ?arxivId }}
-            OPTIONAL {{ <{file_iri}> dcterms:subject ?keywords }}
-            OPTIONAL {{ <{file_iri}> mlipe:affiliation ?affiliations }}
-        }}
-        LIMIT 1
-        "#,
-    );
-
-    let g = |sol: &oxigraph::sparql::QuerySolution, name: &str| -> String {
-        sol.get(name)
-            .map(|v| auth::strip_literal(&v.to_string()))
-            .unwrap_or_default()
-    };
-
-    if let Ok(QueryResults::Solutions(solutions)) = sparql_query(catalog, &query)
-        && let Some(solution) = solutions.flatten().next()
-    {
-        return Some(FileMeta {
-            file_name: g(&solution, "fileName"),
-            title: g(&solution, "title"),
-            authors: g(&solution, "authors"),
-            year: g(&solution, "year"),
-            doi: g(&solution, "doi"),
-            abstract_text: g(&solution, "abstract"),
-            journal: g(&solution, "journal"),
-            volume: g(&solution, "volume"),
-            issue: g(&solution, "issue"),
-            pages: g(&solution, "pages"),
-            publisher: g(&solution, "publisher"),
-            issn: g(&solution, "issn"),
-            arxiv_id: g(&solution, "arxivId"),
-            keywords: g(&solution, "keywords"),
-            affiliations: g(&solution, "affiliations"),
-        });
-    }
-
-    None
-}
-
-fn get_file_references(catalog: &Store, file_id: &str) -> Vec<String> {
-    let file_iri = format!("https://mlipe.2mia.org/files/{}", file_id);
-
-    let query = format!(
-        r#"
-        PREFIX bibo: <http://purl.org/ontology/bibo/>
-        SELECT ?ref WHERE {{
-            <{file_iri}> bibo:cites ?ref .
-        }}
-        "#,
-    );
-
-    let mut refs = Vec::new();
-    if let Ok(QueryResults::Solutions(solutions)) = sparql_query(catalog, &query) {
-        for solution in solutions.flatten() {
-            if let Some(val) = solution.get("ref") {
-                let iri = val.to_string();
-                let doi = iri
-                    .trim_matches(|c| c == '<' || c == '>')
-                    .strip_prefix("https://doi.org/")
-                    .unwrap_or(&iri)
-                    .to_string();
-                refs.push(doi);
-            }
-        }
-    }
-    refs
-}
 
 /// The files `principal` may read in the team at `team_path` and in the
 /// teams below it — the team page's file list. Catalogs the principal may
@@ -488,7 +319,9 @@ pub fn list_readable_files(
         .collect()
 }
 
-/// The entries of one catalog, newest upload first, as template rows.
+/// The entries of one catalog, newest upload first, as template rows. The
+/// query is a constant (no value of any kind is interpolated); the values
+/// are read as stored.
 pub fn list_files_from_catalog(catalog: &Store, team_path: &str) -> Vec<minijinja::Value> {
     let query = r#"
         PREFIX mlipe: <https://mlipe.2mia.org/ontology#>
@@ -512,16 +345,21 @@ pub fn list_files_from_catalog(catalog: &Store, team_path: &str) -> Vec<minijinj
     let mut files = Vec::new();
     if let Ok(QueryResults::Solutions(solutions)) = sparql_query(catalog, query) {
         for solution in solutions.flatten() {
-            let file_iri = solution
+            let uuid = solution
                 .get("file")
-                .map(|v| v.to_string())
-                .unwrap_or_default();
-            let uuid = file_iri.rsplit('/').next().unwrap_or("").trim_matches('>');
+                .and_then(|v| match v {
+                    oxigraph::model::Term::NamedNode(n) => {
+                        n.as_str().strip_prefix(catalog::FILE_IRI_PREFIX)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default()
+                .to_string();
 
             let g = |name: &str| -> String {
                 solution
                     .get(name)
-                    .map(|v| auth::strip_literal(&v.to_string()))
+                    .map(catalog::term_value)
                     .unwrap_or_default()
             };
 
@@ -558,4 +396,355 @@ pub fn list_files_from_catalog(catalog: &Store, team_path: &str) -> Vec<minijinj
     }
 
     files
+}
+
+#[cfg(test)]
+mod tests {
+    //! Issue #21 over HTTP: upload, edit, view, download and delete with
+    //! values that SPARQL text could not carry; ids that are not UUIDs;
+    //! uploads that are not PDFs.
+
+    use axum::http::StatusCode;
+    use axum_test::TestServer;
+    use axum_test::multipart::{MultipartForm, Part};
+
+    use super::*;
+    use crate::routes::create_router;
+    use crate::store::sparql_update;
+
+    const TITLE: &str = "A \"quoted\" title \\ with backslash — Übersicht";
+    const ABSTRACT: &str = "First paragraph.\n\nSecond paragraph, \"quoted\"\twith a tab.";
+    // The test client does not encode a `"` in a multipart file name (a
+    // browser sends `%22`); a quote and a line break in a file name are
+    // covered by the catalog's own tests.
+    const FILE_NAME: &str = "my paper \\ ü.pdf";
+    const PDF: &[u8] = b"%PDF-1.4\n% a tiny file\n%%EOF\n";
+
+    /// A server logged in as "admin" (root-team admin), its state and the
+    /// temporary files directory (removed on drop).
+    struct World {
+        state: AppState,
+        server: TestServer,
+        files_dir: std::path::PathBuf,
+    }
+
+    impl Drop for World {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.files_dir);
+        }
+    }
+
+    async fn world() -> World {
+        let mut state = AppState::new().unwrap();
+        let files_dir = std::env::temp_dir().join(format!("concon-files-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&files_dir).unwrap();
+        state.files_dir = files_dir.clone();
+        let hash = crate::auth::hash_password("secret");
+        sparql_update(
+            &state.store_manager.system,
+            &format!(
+                r#"PREFIX mlipe: <https://mlipe.2mia.org/ontology#>
+                INSERT DATA {{
+                    <https://mlipe.2mia.org/teams/root> a mlipe:Team ;
+                        mlipe:teamName "root" ;
+                        mlipe:hasAdmin <https://mlipe.2mia.org/users/admin> .
+                    <https://mlipe.2mia.org/users/admin> a mlipe:User ;
+                        mlipe:username "admin" ; mlipe:passwordHash "{hash}" .
+                }}"#
+            ),
+        )
+        .unwrap();
+        let server = TestServer::builder()
+            .save_cookies()
+            .build(create_router(state.clone()));
+        let login = server
+            .post("/_login")
+            .form(&[("username", "admin"), ("password", "secret")])
+            .await;
+        assert_eq!(login.status_code(), StatusCode::SEE_OTHER);
+        World {
+            state,
+            server,
+            files_dir,
+        }
+    }
+
+    /// Upload `bytes` as `file_name` to the root team.
+    async fn upload(world: &World, file_name: &str, bytes: &[u8]) -> axum_test::TestResponse {
+        let form = MultipartForm::new().add_text("team_path", "root").add_part(
+            "file",
+            Part::bytes(bytes.to_vec())
+                .file_name(file_name)
+                .mime_type("application/pdf"),
+        );
+        world
+            .server
+            .post("/_api/files/upload")
+            .multipart(form)
+            .await
+    }
+
+    /// The ids of the files in the root catalog.
+    fn root_file_ids(world: &World) -> Vec<String> {
+        let Some(catalog) = world.state.store_manager.get_file_catalog("root") else {
+            return Vec::new();
+        };
+        list_files_from_catalog(&catalog, "root")
+            .iter()
+            .map(|row| row.get_attr("uuid").unwrap().to_string())
+            .collect()
+    }
+
+    fn html_escaped(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&#x27;")
+            .replace('/', "&#x2f;")
+    }
+
+    #[tokio::test]
+    async fn metadata_with_every_character_survives_upload_edit_view_and_download() {
+        let w = world().await;
+        let r = upload(&w, FILE_NAME, PDF).await;
+        assert_eq!(r.status_code(), StatusCode::SEE_OTHER, "{}", r.text());
+        let ids = root_file_ids(&w);
+        assert_eq!(ids.len(), 1);
+        let id = &ids[0];
+        assert!(catalog::is_file_id(id));
+        assert!(w.files_dir.join("root").join(format!("{id}.pdf")).exists());
+
+        let catalog = w.state.store_manager.get_file_catalog("root").unwrap();
+        let record = catalog::read_file(&catalog, id).unwrap();
+        assert_eq!(record.file_name, FILE_NAME);
+        assert!(record.metadata.is_empty());
+
+        // The file name is shown unchanged (HTML-escaped) on the list and
+        // the page.
+        let list = w.server.get("/_files").await;
+        assert_eq!(list.status_code(), StatusCode::OK);
+        assert!(list.text().contains(&html_escaped(FILE_NAME)));
+        let view = w.server.get(&format!("/_files/{id}/_view")).await;
+        assert_eq!(view.status_code(), StatusCode::OK);
+        assert!(view.text().contains(&html_escaped(FILE_NAME)));
+
+        // Edit with line breaks, quotes, backslashes and non-ASCII.
+        let edit = w
+            .server
+            .post(&format!("/_files/{id}/_edit"))
+            .form(&[
+                ("title", TITLE),
+                ("authors", "Müller, J.; 李, 雷"),
+                ("year", "2026"),
+                ("doi", "10.1234/x\"y"),
+                ("abstract_text", ABSTRACT),
+                ("journal", ""),
+                ("volume", " "),
+                ("issue", ""),
+                ("pages", "1–10"),
+                ("publisher", ""),
+                ("issn", ""),
+                ("arxiv_id", ""),
+                ("keywords", "a\\b; c\nd"),
+                ("affiliations", ""),
+            ])
+            .await;
+        assert_eq!(edit.status_code(), StatusCode::SEE_OTHER, "{}", edit.text());
+
+        let record = catalog::read_file(&catalog, id).unwrap();
+        assert_eq!(record.metadata.title, TITLE);
+        assert_eq!(record.metadata.abstract_text, ABSTRACT);
+        assert_eq!(record.metadata.authors, "Müller, J.; 李, 雷");
+        assert_eq!(record.metadata.doi, "10.1234/x\"y");
+        assert_eq!(record.metadata.keywords, "a\\b; c\nd");
+        assert_eq!(record.metadata.volume, "");
+        assert_eq!(record.file_name, FILE_NAME);
+        // Empty and blank fields are not stored at all.
+        let empty_literals = catalog
+            .iter()
+            .filter_map(Result::ok)
+            .filter(|q| matches!(&q.object, oxigraph::model::Term::Literal(l) if l.value().trim().is_empty()))
+            .count();
+        assert_eq!(empty_literals, 0);
+
+        // Shown unchanged on the page, the form and the list.
+        let view = w.server.get(&format!("/_files/{id}/_view")).await;
+        assert_eq!(view.status_code(), StatusCode::OK);
+        let page = view.text();
+        assert!(page.contains(&html_escaped(TITLE)), "{page}");
+        assert!(page.contains(&html_escaped(ABSTRACT)), "{page}");
+        assert!(page.contains("Müller, J.; 李, 雷"));
+        assert!(!page.contains("Volume"), "a blank field is not shown");
+        let form = w.server.get(&format!("/_files/{id}/_edit")).await;
+        assert_eq!(form.status_code(), StatusCode::OK);
+        let form = form.text();
+        assert!(form.contains(&html_escaped(TITLE)), "{form}");
+        assert!(form.contains(&html_escaped(ABSTRACT)), "{form}");
+        let list = w.server.get("/_files").await;
+        assert!(list.text().contains(&html_escaped(TITLE)));
+
+        // The download carries the exact name in `filename*` and is the PDF.
+        let download = w.server.get(&format!("/_files/{id}")).await;
+        assert_eq!(download.status_code(), StatusCode::OK);
+        let disposition = download
+            .headers()
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            disposition,
+            "attachment; filename=\"my paper _ _.pdf\"; \
+             filename*=UTF-8''my%20paper%20%5C%20%C3%BC.pdf"
+        );
+        assert_eq!(download.as_bytes().as_ref(), PDF);
+
+        // Delete: record and file gone, in that order.
+        let del = w.server.post(&format!("/_files/{id}/_delete")).await;
+        assert_eq!(del.status_code(), StatusCode::SEE_OTHER);
+        assert!(catalog::read_file(&catalog, id).is_none());
+        assert_eq!(catalog.len().unwrap(), 0);
+        assert!(!w.files_dir.join("root").join(format!("{id}.pdf")).exists());
+        assert_eq!(
+            w.server.get(&format!("/_files/{id}")).await.status_code(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_not_a_pdf_is_refused() {
+        let w = world().await;
+        for (name, bytes) in [
+            ("notes.pdf", b"Hello, this is text".as_slice()),
+            ("page.html", b"<html>%PDF-</html>".as_slice()),
+            ("empty.pdf", b"".as_slice()),
+            ("short.pdf", b"%PDF".as_slice()),
+        ] {
+            let r = upload(&w, name, bytes).await;
+            assert_eq!(r.status_code(), StatusCode::BAD_REQUEST, "{name}");
+        }
+        assert!(root_file_ids(&w).is_empty());
+        assert!(w.state.store_manager.get_file_catalog("root").is_none());
+        let root_dir = w.files_dir.join("root");
+        assert!(!root_dir.exists() || std::fs::read_dir(root_dir).unwrap().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_file_id_that_is_not_a_uuid_is_not_found() {
+        let w = world().await;
+        assert_eq!(
+            upload(&w, "a.pdf", PDF).await.status_code(),
+            StatusCode::SEE_OTHER
+        );
+        let id = root_file_ids(&w).remove(0);
+        let catalog = w.state.store_manager.get_file_catalog("root").unwrap();
+        let before = catalog.len().unwrap();
+        // The same file under a different spelling, and plain non-ids; the
+        // on-disk name of a real file does not help either.
+        let bad_ids = [
+            id.to_uppercase(),
+            id.replace('-', ""),
+            format!("{id}.pdf"),
+            "not-a-uuid".to_string(),
+            "550e8400".to_string(),
+        ];
+        for bad in &bad_ids {
+            let s = &w.server;
+            assert_eq!(
+                s.get(&format!("/_files/{bad}")).await.status_code(),
+                StatusCode::NOT_FOUND,
+                "download {bad}"
+            );
+            assert_eq!(
+                s.get(&format!("/_files/{bad}/_view")).await.status_code(),
+                StatusCode::NOT_FOUND,
+                "view {bad}"
+            );
+            assert_eq!(
+                s.get(&format!("/_files/{bad}/_edit")).await.status_code(),
+                StatusCode::NOT_FOUND,
+                "edit form {bad}"
+            );
+            let edit = s
+                .post(&format!("/_files/{bad}/_edit"))
+                .form(&[("title", "x")])
+                .await;
+            assert_eq!(edit.status_code(), StatusCode::NOT_FOUND, "edit {bad}");
+            let del = s.post(&format!("/_files/{bad}/_delete")).await;
+            assert_eq!(del.status_code(), StatusCode::NOT_FOUND, "delete {bad}");
+        }
+        // A well-formed id the catalog does not know is not found either,
+        // and nothing was written or removed.
+        let unknown = uuid::Uuid::new_v4().to_string();
+        let edit = w
+            .server
+            .post(&format!("/_files/{unknown}/_edit"))
+            .form(&[("title", "x")])
+            .await;
+        assert_eq!(edit.status_code(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            w.server
+                .post(&format!("/_files/{unknown}/_delete"))
+                .await
+                .status_code(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(catalog.len().unwrap(), before);
+        assert!(w.files_dir.join("root").join(format!("{id}.pdf")).exists());
+    }
+
+    #[tokio::test]
+    async fn a_form_that_is_not_the_edit_form_is_a_bad_request() {
+        let w = world().await;
+        assert_eq!(
+            upload(&w, "a.pdf", PDF).await.status_code(),
+            StatusCode::SEE_OTHER
+        );
+        let id = root_file_ids(&w).remove(0);
+        let catalog = w.state.store_manager.get_file_catalog("root").unwrap();
+        // Fields that are missing are empty; a body that is not the form
+        // (here: a field given twice) is refused without touching the record.
+        let edit = w
+            .server
+            .post(&format!("/_files/{id}/_edit"))
+            .form(&[("title", "Only a title")])
+            .await;
+        assert_eq!(edit.status_code(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            catalog::read_file(&catalog, id.as_str())
+                .unwrap()
+                .metadata
+                .title,
+            "Only a title"
+        );
+        let edit = w
+            .server
+            .post(&format!("/_files/{id}/_edit"))
+            .content_type("application/x-www-form-urlencoded")
+            .text("title=a&title=b")
+            .await;
+        assert_eq!(edit.status_code(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            catalog::read_file(&catalog, id.as_str())
+                .unwrap()
+                .metadata
+                .title,
+            "Only a title"
+        );
+    }
+
+    #[test]
+    fn content_disposition_is_always_a_valid_header() {
+        assert_eq!(
+            content_disposition("plain.pdf").to_str().unwrap(),
+            "attachment; filename=\"plain.pdf\"; filename*=UTF-8''plain.pdf"
+        );
+        let v = content_disposition("a\r\nb\"c\\d é.pdf");
+        assert_eq!(
+            v.to_str().unwrap(),
+            "attachment; filename=\"a__b_c_d _.pdf\"; filename*=UTF-8''a%0D%0Ab%22c%5Cd%20%C3%A9.pdf"
+        );
+    }
 }
