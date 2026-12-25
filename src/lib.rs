@@ -1,5 +1,6 @@
 pub mod access;
 pub mod auth;
+pub mod catalog;
 pub mod config;
 pub mod grobid;
 pub mod inference;

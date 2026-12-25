@@ -6,6 +6,7 @@ use oxigraph::store::Store;
 use tower_cookies::Cookies;
 
 use crate::access::{self, DatasetRead, Principal, TeamFiles};
+use crate::catalog;
 
 use super::entity;
 use super::files;
@@ -957,9 +958,16 @@ async fn content_post(
                 Err(_) => return access::not_found(),
             };
             if write_action == access::Action::Write {
-                let body_str = String::from_utf8_lossy(&body).to_string();
-                let form: files::FileEditForm =
-                    serde_urlencoded::from_str(&body_str).unwrap_or_default();
+                // A missing field is empty (and clears the stored value); a
+                // body that is not the form is refused.
+                let body_str = String::from_utf8_lossy(&body);
+                let form: catalog::FileMetadata = match serde_urlencoded::from_str(&body_str) {
+                    Ok(form) => form,
+                    Err(e) => {
+                        return (StatusCode::BAD_REQUEST, format!("Invalid form: {e}"))
+                            .into_response();
+                    }
+                };
                 files::file_edit_submit(&files, &team_url_prefix, file_id, form).await
             } else {
                 files::file_delete(&state, &files, &team_url_prefix, file_id).await

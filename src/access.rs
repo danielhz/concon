@@ -635,9 +635,9 @@ impl TeamFiles {
     }
 
     /// Where the file `file_id` of this team lives on disk. The id is a
-    /// single safe name segment; anything else has no path.
+    /// UUID (`catalog::is_file_id`); anything else has no path.
     pub fn file_path(&self, state: &AppState, file_id: &str) -> Option<PathBuf> {
-        if !crate::store::is_valid_name_segment(file_id) {
+        if !crate::catalog::is_file_id(file_id) {
             return None;
         }
         Some(
