@@ -2364,4 +2364,297 @@ mod tests {
         assert!(crate::auth::resolve_team_path(sys, &["ok.1".to_string()]).is_some());
         server.get("/ok.1").await.assert_status_ok();
     }
+
+    // ---- Issue #18: stable user identity ----
+
+    /// A user created through the admin form gets an opaque IRI under the
+    /// base URL, a page at `/_users/<id>`, and is reachable by name through
+    /// a 308; the page shows the username only to the user and to root
+    /// admins, and the display name to everyone once set.
+    #[tokio::test]
+    async fn user_pages_by_id_and_by_name() {
+        let state = setup_state();
+        let server = server_for(state.clone());
+        login(&server).await.assert_status(StatusCode::SEE_OTHER);
+        let r = server
+            .post("/_admin/users/new")
+            .form(&[
+                ("username", "alice@example.org"),
+                ("password", "pw"),
+                ("display_name", ""),
+            ])
+            .await;
+        r.assert_status(StatusCode::SEE_OTHER);
+        let sys = &state.store_manager.system;
+        let alice = crate::auth::user_by_username(sys, "alice@example.org").unwrap();
+        let id = crate::auth::user_id_of(&alice.iri).expect("uuid id");
+        assert_eq!(alice.iri, format!("{}/_users/{id}", state.base_url));
+        assert!(!alice.iri.contains("alice"));
+        // Second user, Bob, with a display name.
+        server
+            .post("/_admin/users/new")
+            .form(&[
+                ("username", "bob@example.org"),
+                ("password", "pw"),
+                ("display_name", "Bob B."),
+            ])
+            .await
+            .assert_status(StatusCode::SEE_OTHER);
+        let bob = crate::auth::user_by_username(sys, "bob@example.org").unwrap();
+        let bob_id = crate::auth::user_id_of(&bob.iri).unwrap();
+
+        // By name: 308 to the id page (any client, no login needed).
+        let anon = TestServer::new(create_router(state.clone()));
+        let r = anon.get("/_users/alice@example.org").await;
+        r.assert_status(StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(r.headers()["location"], format!("/_users/{id}"));
+        // Unknown name or id: 404.
+        anon.get("/_users/nobody@example.org")
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+        anon.get("/_users/00000000-0000-4000-8000-000000000000")
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+
+        // The page as an anonymous visitor: a neutral label, no email
+        // anywhere, no display-name form.
+        let r = anon.get(&format!("/_users/{id}")).await;
+        r.assert_status_ok();
+        let page = r.text().replace("&#x2f;", "/");
+        assert!(page.contains(&format!(r#"<h1 class="user-label">user {}</h1>"#, &id[..8])), "{page}");
+        assert!(!page.contains("alice@example.org"), "{page}");
+        assert!(!page.contains("display-name-form"), "{page}");
+        // Bob's page shows his display name to everyone.
+        let page = anon.get(&format!("/_users/{bob_id}")).await.text().replace("&#x2f;", "/");
+        assert!(page.contains(r#"<h1 class="user-label">Bob B.</h1>"#), "{page}");
+        assert!(!page.contains("bob@example.org"), "{page}");
+
+        // As the root admin: the username and the form.
+        let r = server.get(&format!("/_users/{id}")).await;
+        r.assert_status_ok();
+        let page = r.text().replace("&#x2f;", "/");
+        assert!(page.contains(r#"<h1 class="user-label">alice@example.org</h1>"#), "{page}");
+        assert!(page.contains(r#"<code>alice@example.org</code>"#), "{page}");
+        assert!(page.contains("display-name-form"), "{page}");
+
+        // As Alice herself: the same; as Bob: neither.
+        let as_alice = server_for(state.clone());
+        as_alice
+            .post("/_login")
+            .form(&[("username", "alice@example.org"), ("password", "pw")])
+            .await
+            .assert_status(StatusCode::SEE_OTHER);
+        let page = as_alice.get(&format!("/_users/{id}")).await.text().replace("&#x2f;", "/");
+        assert!(page.contains(r#"<code>alice@example.org</code>"#) && page.contains("display-name-form"), "{page}");
+        let as_bob = server_for(state.clone());
+        as_bob
+            .post("/_login")
+            .form(&[("username", "bob@example.org"), ("password", "pw")])
+            .await
+            .assert_status(StatusCode::SEE_OTHER);
+        let page = as_bob.get(&format!("/_users/{id}")).await.text().replace("&#x2f;", "/");
+        assert!(!page.contains("alice@example.org") && !page.contains("display-name-form"), "{page}");
+
+        // The users list: labels for everyone, usernames for root admins.
+        let list = anon.get("/_users").await.text().replace("&#x2f;", "/");
+        assert!(list.contains(&format!(r#"<a href="/_users/{id}">user {}</a>"#, &id[..8])), "{list}");
+        assert!(list.contains(&format!(r#"<a href="/_users/{bob_id}">Bob B.</a>"#)), "{list}");
+        assert!(!list.contains("@example.org"), "{list}");
+        assert!(!list.contains("<th>Username</th>"), "{list}");
+        let list = server.get("/_users").await.text().replace("&#x2f;", "/");
+        assert!(list.contains("<th>Username</th>") && list.contains(r#"<td class="user-username">alice@example.org</td>"#), "{list}");
+        // Bob: no username column; Alice by neutral label; his own row by
+        // his username (he may see his own), as the rule says.
+        let list = as_bob.get("/_users").await.text().replace("&#x2f;", "/");
+        assert!(!list.contains("alice@example.org"), "{list}");
+        assert!(!list.contains("<th>Username</th>"), "{list}");
+        assert!(list.contains(&format!(r#"<a href="/_users/{bob_id}">Bob B.</a>"#)), "{list}");
+        let page = as_bob.get(&format!("/_users/{bob_id}")).await.text().replace("&#x2f;", "/");
+        assert!(page.contains(r#"<code>bob@example.org</code>"#) && page.contains("display-name-form"), "{page}");
+    }
+
+    /// The display name: set by the user and by a root admin (and cleared),
+    /// refused to another user (403) and to an anonymous visitor (login
+    /// redirect); validated (400); unknown id 404.
+    #[tokio::test]
+    async fn display_name_is_set_by_self_and_root_admin() {
+        let state = setup_state();
+        let sys = &state.store_manager.system;
+        let alice = crate::auth::create_user(sys, &state.base_url, "alice@example.org", &crate::auth::hash_password("pw"), None, None).unwrap();
+        let bob = crate::auth::create_user(sys, &state.base_url, "bob@example.org", &crate::auth::hash_password("pw"), None, None).unwrap();
+        let id = crate::auth::user_id_of(alice.as_str()).unwrap();
+        let bob_id = crate::auth::user_id_of(bob.as_str()).unwrap();
+        let action = format!("/_users/{id}/_display-name");
+        let name_of = || crate::auth::user_by_iri(sys, alice.as_str()).unwrap().display_name;
+
+        let anon = TestServer::new(create_router(state.clone()));
+        let r = anon.post(&action).form(&[("display_name", "Mallory")]).await;
+        r.assert_status(StatusCode::SEE_OTHER);
+        assert_eq!(r.headers()["location"], "/_login");
+        assert_eq!(name_of(), None);
+
+        let as_bob = server_for(state.clone());
+        as_bob.post("/_login").form(&[("username", "bob@example.org"), ("password", "pw")]).await;
+        as_bob
+            .post(&action)
+            .form(&[("display_name", "Mallory")])
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
+        assert_eq!(name_of(), None);
+
+        let as_alice = server_for(state.clone());
+        as_alice.post("/_login").form(&[("username", "alice@example.org"), ("password", "pw")]).await;
+        let r = as_alice.post(&action).form(&[("display_name", "  Alice Liddell ")]).await;
+        r.assert_status(StatusCode::SEE_OTHER);
+        assert_eq!(r.headers()["location"], format!("/_users/{id}"));
+        assert_eq!(name_of().as_deref(), Some("Alice Liddell"));
+        // Shown to everyone now, and pre-filled in her form.
+        let page = anon.get(&format!("/_users/{id}")).await.text().replace("&#x2f;", "/");
+        assert!(page.contains(r#"<h1 class="user-label">Alice Liddell</h1>"#), "{page}");
+        let page = as_alice.get(&format!("/_users/{id}")).await.text().replace("&#x2f;", "/");
+        assert!(page.contains(r#"value="Alice Liddell""#), "{page}");
+        // Invalid: control characters / too long → 400, unchanged.
+        as_alice
+            .post(&action)
+            .form(&[("display_name", "a\u{7}b")])
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+        as_alice
+            .post(&action)
+            .form(&[("display_name", &"x".repeat(crate::auth::MAX_DISPLAY_NAME_LEN + 1))])
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+        assert_eq!(name_of().as_deref(), Some("Alice Liddell"));
+
+        // The root admin changes and clears it; Bob's too.
+        let admin = server_for(state.clone());
+        login(&admin).await;
+        admin.post(&action).form(&[("display_name", "A. Liddell")]).await.assert_status(StatusCode::SEE_OTHER);
+        assert_eq!(name_of().as_deref(), Some("A. Liddell"));
+        admin.post(&action).form(&[("display_name", "")]).await.assert_status(StatusCode::SEE_OTHER);
+        assert_eq!(name_of(), None);
+        admin
+            .post(&format!("/_users/{bob_id}/_display-name"))
+            .form(&[("display_name", "Bob")])
+            .await
+            .assert_status(StatusCode::SEE_OTHER);
+        assert_eq!(crate::auth::user_by_iri(sys, bob.as_str()).unwrap().display_name.as_deref(), Some("Bob"));
+        admin
+            .post("/_users/00000000-0000-4000-8000-000000000000/_display-name")
+            .form(&[("display_name", "x")])
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+        admin
+            .post("/_users/not-an-id/_display-name")
+            .form(&[("display_name", "x")])
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+    }
+
+    /// Deleting a user keeps the username reserved: the id page and the name
+    /// answer 410, re-creating the name is a 409 with the reason, the user
+    /// cannot log in, and the admin page lists the reserved name.
+    #[tokio::test]
+    async fn deleted_username_stays_reserved() {
+        let state = setup_state();
+        let server = server_for(state.clone());
+        login(&server).await.assert_status(StatusCode::SEE_OTHER);
+        server
+            .post("/_admin/users/new")
+            .form(&[("username", "carol@example.org"), ("password", "pw")])
+            .await
+            .assert_status(StatusCode::SEE_OTHER);
+        let sys = &state.store_manager.system;
+        let carol = crate::auth::user_by_username(sys, "carol@example.org").unwrap();
+        let id = crate::auth::user_id_of(&carol.iri).unwrap();
+        // Creating the same name again while it exists: 409.
+        let r = server
+            .post("/_admin/users/new")
+            .form(&[("username", "carol@example.org"), ("password", "pw")])
+            .await;
+        r.assert_status(StatusCode::CONFLICT);
+        assert!(r.text().contains("already exists"));
+
+        server
+            .post("/_admin/users/delete")
+            .form(&[("username", "carol@example.org")])
+            .await
+            .assert_status(StatusCode::SEE_OTHER);
+        let anon = TestServer::new(create_router(state.clone()));
+        anon.get(&format!("/_users/{id}")).await.assert_status(StatusCode::GONE);
+        anon.get("/_users/carol@example.org").await.assert_status(StatusCode::GONE);
+        let r = server
+            .post("/_admin/users/new")
+            .form(&[("username", "carol@example.org"), ("password", "pw")])
+            .await;
+        r.assert_status(StatusCode::CONFLICT);
+        assert!(r.text().contains("deleted account"), "{}", r.text());
+        assert!(crate::auth::find_user_by_username(sys, "carol@example.org").is_none());
+        let r = anon
+            .post("/_login")
+            .form(&[("username", "carol@example.org"), ("password", "pw")])
+            .await;
+        r.assert_status_ok(); // the login form again, not a session
+        let page = server.get("/_admin/users").await.text().replace("&#x2f;", "/");
+        assert!(page.contains("Reserved usernames") && page.contains("<code>carol@example.org</code>"), "{page}");
+        assert!(!page.contains(&format!(r#"href="/_users/{id}""#)), "not listed as a user: {page}");
+        // Deleting a reserved name again is a no-op redirect.
+        server
+            .post("/_admin/users/delete")
+            .form(&[("username", "carol@example.org")])
+            .await
+            .assert_status(StatusCode::SEE_OTHER);
+        assert!(crate::auth::user_by_username(sys, "carol@example.org").unwrap().deleted);
+        // The import refuses it too (dry run and apply).
+        let bundle = crate::migrate_io::UsersBundle::new(
+            3,
+            vec![crate::migrate_io::UserRecord {
+                iri: "https://elsewhere.example/_users/x".into(),
+                username: "carol@example.org".into(),
+                password_hash: "$argon2id$x".into(),
+                display_name: None,
+            }],
+        );
+        let json = serde_json::to_vec(&bundle).unwrap();
+        for dry in [true, false] {
+            let mut form = axum_test::multipart::MultipartForm::new().add_part(
+                "bundle",
+                axum_test::multipart::Part::bytes(json.clone()).file_name("b.json"),
+            );
+            if dry {
+                form = form.add_text("dry_run", "on");
+            }
+            let r = server.post("/_admin/users/import").multipart(form).await;
+            r.assert_status_ok();
+            let page = r.text().replace("&#x2f;", "/");
+            assert!(page.contains("Refused (reserved):</strong> carol@example.org"), "{page}");
+        }
+        assert!(crate::auth::user_by_username(sys, "carol@example.org").unwrap().deleted);
+    }
+
+    /// Team members are shown by label; the username column only to root
+    /// admins. The root admin cannot delete their own account.
+    #[tokio::test]
+    async fn team_members_follow_the_username_rule() {
+        let state = setup_state();
+        let sys = &state.store_manager.system;
+        let root = format!("<{}>", crate::auth::ROOT_TEAM_IRI);
+        crate::auth::create_user(sys, &state.base_url, "dana@example.org", &crate::auth::hash_password("pw"), Some("Dana"), Some(&root)).unwrap();
+        let erin = crate::auth::create_user(sys, &state.base_url, "erin@example.org", &crate::auth::hash_password("pw"), None, Some(&root)).unwrap();
+        let erin_id = crate::auth::user_id_of(erin.as_str()).unwrap();
+        let server = server_for(state.clone());
+        login(&server).await;
+        let page = server.get("/").await.text().replace("&#x2f;", "/");
+        assert!(page.contains("<th>Name</th><th>Username</th>"), "{page}");
+        assert!(page.contains(r#"<td class="user-username">erin@example.org</td>"#), "{page}");
+        assert!(page.contains(&format!(r#"<a href="/_users/{erin_id}">erin@example.org</a>"#)), "admin sees the username as label: {page}");
+        assert!(page.contains(">Dana</a>"), "{page}");
+        // Self-deletion is refused.
+        server
+            .post("/_admin/users/delete")
+            .form(&[("username", "admin")])
+            .await
+            .assert_status(StatusCode::SEE_OTHER);
+        assert!(crate::auth::find_user_by_username(sys, "admin").is_some());
+    }
 }

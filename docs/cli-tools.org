@@ -33,15 +33,27 @@ Example:
 ./target/release/reset_password yuji.ikeda@imw.uni-stuttgart.de 1234
 #+end_example
 
-The username is matched as a stored literal value (no query text is built from it), so any existing account can be reset, including one whose name predates the username rule (see =deployment.org=, "Usernames").
+The username is matched as a stored literal value (no query text is built from it), so any existing account can be reset, including one whose name predates the username rule (see =deployment.org=, "User identity"). A deleted (reserved) username is not an account and is reported as not found.
 
 ** migrate
 
 Run schema migrations.  Creates a backup of the data directory before
-applying changes.
+applying changes.  Reads =concon.toml= for the data directory and
+=server.base_url= (required, like for the server).
 
 #+begin_example
 ./target/release/migrate
+#+end_example
+
+With =--rebase-user-iris= it re-runs the user-identity rewrite of
+migration 2→3 on a store that is already current: after =server.base_url=
+changed (a host move), every user gets a new IRI under the new base URL
+and every reference (system store, annotations graphs, file catalogs)
+follows; the old IRI is kept as =mlipe:formerIri=.  Also backs up first.
+See =deployment.org=, "User identity".
+
+#+begin_example
+./target/release/migrate --rebase-user-iris
 #+end_example
 
 ** dump_system

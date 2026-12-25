@@ -126,8 +126,19 @@ ObjectProperty: mlipe:permitsAction
 
 ** User properties
 
+A user IRI is =<base_url>/_users/<uuid>= — opaque, minted at creation, never derived from the username (see =docs/deployment.org=, "User identity"). The username is set at creation and never changes; the display name (=as:name=, from ActivityStreams) can change and is what pages show. A deleted account leaves a =mlipe:DeletedUser= record under the same IRI (username and deletion time only), so the username is never registered again and references to the user resolve to "deleted user".
+
 #+begin_src omn
+Class: mlipe:DeletedUser
+    # The reserved record of a deleted account: username and deletedAt only.
+
 DatatypeProperty: mlipe:username
+    Domain: mlipe:User or mlipe:DeletedUser
+    Range: xsd:string
+    Characteristics: Functional
+
+DatatypeProperty: as:name
+    # https://www.w3.org/ns/activitystreams#name — the display name.
     Domain: mlipe:User
     Range: xsd:string
     Characteristics: Functional
@@ -139,6 +150,16 @@ DatatypeProperty: mlipe:email
 DatatypeProperty: mlipe:passwordHash
     Domain: mlipe:User
     Range: xsd:string
+    Characteristics: Functional
+
+ObjectProperty: mlipe:formerIri
+    # An identifier the user had before the user-identity migration or a
+    # base-URL change; kept so older exports and references still resolve.
+    Domain: mlipe:User or mlipe:DeletedUser
+
+DatatypeProperty: mlipe:deletedAt
+    Domain: mlipe:DeletedUser
+    Range: xsd:dateTime
     Characteristics: Functional
 #+end_src
 

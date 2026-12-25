@@ -47,7 +47,7 @@ catalog dataset:
 | =mlipe:fileDOI=       | DOI of the paper                 | Yes      |
 | =mlipe:fileSize=      | File size in bytes               | No       |
 | =mlipe:mimeType=      | MIME type (=application/pdf=)    | No       |
-| =mlipe:uploadedBy=    | IRI of the user who uploaded     | No       |
+| =mlipe:uploadedBy=    | IRI of the user who uploaded (=<base_url>/_users/<uuid>=, see =deployment.org=, "User identity") | No       |
 | =mlipe:uploadedAt=    | Upload timestamp (xsd:dateTime)  | No       |
 
 Example catalog entry:
@@ -65,7 +65,7 @@ Example catalog entry:
     mlipe:fileDOI "10.1234/example.2026.001" ;
     mlipe:fileSize 2048000 ;
     mlipe:mimeType "application/pdf" ;
-    mlipe:uploadedBy <https://mlipe.2mia.org/users/alice> ;
+    mlipe:uploadedBy <https://kg.example.org/_users/3f1c9b2e-6d4a-4c0e-9a7b-2e8f5d1c0a44> ;
     mlipe:uploadedAt "2026-03-31T10:00:00Z"^^xsd:dateTime .
 #+end_src
 

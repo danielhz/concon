@@ -61,7 +61,9 @@ See =file-sharing.org= for details.
 | =/_logout=          | Logout action                                  |
 | =/_health=          | Health check endpoint                          |
 | =/_users=           | Users list                                     |
-| =/_users/daniel=    | Daniel's profile page                          |
+| =/_users/<id>=      | A user's page; the id is the =<uuid>= of the user IRI =<base_url>/_users/<uuid>=, so the IRI is its own address |
+| =/_users/<username>= | Permanent redirect (308) to =/_users/<id>=; =410 Gone= for the username of a deleted account |
+| =/_users/<id>/_display-name= | POST: set or clear the display name (the user themself and root admins) |
 | =/_change-password= | Change password page                           |
 | =/_api/datasets=    | Dataset API (JSON; list is public, create/delete need an authorized user) |
 

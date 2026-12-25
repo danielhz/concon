@@ -29,6 +29,20 @@ Consequences worth spelling out, with a team =materials= and a sub-team =materia
 
 Writing is not covered here. The write and delete rules are unchanged by this document (=auth::can_write_dataset=, =auth::can_access_files=); =access::allows= only routes them.
 
+* Who sees a username
+
+Usernames are personal data (on the deployed server they are email addresses), so they are shown to as few people as possible. The rule is applied by one function, =auth::may_see_username= (=src/auth.rs=), and nowhere else:
+
+| Who                                  | Sees the username of a user |
+|--------------------------------------+-----------------------------|
+| The user themself                    | yes                         |
+| Admins of the root team              | yes                         |
+| Everyone else, logged in or not      | no                          |
+
+Wherever a page names a person (a note's author, a team's members, the users list, a user's page) it shows the user's /display name/ (=as:name=), which the user and root admins can set. A user without a display name is shown by username to the viewers above and as =user <first eight characters of the id>= to everyone else, linking to the user's page. The author of a note whose account was deleted reads =deleted user= and links nowhere. Team admins are not an exception: they see the members of their team by display name or neutral label unless they are also root admins.
+
+The user page =/_users/<id>= and the users list are public, like the team pages: they show teams and the datasets both the user and the viewer may read, and the username only under the rule above. =/_users/<username>= redirects to the id page, so finding a page by name does not reveal more than the page itself; a deleted username answers =410 Gone=.
+
 * How reads answer
 
 - A read that is refused answers exactly like a read of something that does not exist: =404 Not Found=. Nobody learns whether a dataset or a team exists by asking for it.

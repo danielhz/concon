@@ -2493,6 +2493,47 @@ mlips:usesFramework a owl:ObjectProperty .
         assert!(row.modified.is_some());
     }
 
+    /// Issue #18: a note whose author's account was deleted reads "deleted
+    /// user", links nowhere, and can no longer be edited by anyone — not even
+    /// by a session that still carries the deleted user's IRI; the edit
+    /// check compares identities, so a new account with the same display
+    /// name is not the author either.
+    #[tokio::test]
+    async fn notes_of_a_deleted_author_are_frozen() {
+        let subject = "https://w3id.org/mlips#Method";
+        let (state, id) = state_with_note(subject, "alice", "by alice");
+        let sys = &state.store_manager.system;
+        let store = state.store_manager.get_dataset("t/d").unwrap();
+        let alice_iri = user(sys, "alice");
+        let stale = Principal::user(&alice_iri, "alice");
+        assert!(notes(&store, sys, subject, Some("alice"))[0].editable);
+
+        auth::delete_user(sys, &alice_iri).unwrap();
+        for viewer in [None, Some("alice"), Some("bob")] {
+            let row = notes(&store, sys, subject, viewer).remove(0);
+            assert_eq!(row.creator, "deleted user", "{viewer:?}");
+            assert!(row.creator_href.is_none() && row.creator_deleted);
+            assert!(!row.editable, "{viewer:?}");
+        }
+        assert_eq!(notes_as_admin(&store, sys, subject)[0].creator, "deleted user");
+        for p in [&stale, &who(sys, Some("bob")), &Principal::user("https://kg.example.org/_users/x", "alice")] {
+            let resp = mutate_annotation(
+                &state,
+                &store,
+                "/t/_ds/d",
+                subject,
+                p,
+                &id,
+                NoteAction::Edit { text: "hijack" },
+                NoteReply::Redirect,
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{p:?}");
+        }
+        assert_eq!(notes(&store, sys, subject, None)[0].body, "by alice");
+        assert_eq!(note_quad_count(&store, &id), 5);
+    }
+
     // ---- Issue #9: ids minted in Rust; redirect onto the anchor; fragments ----
 
     /// The note id is minted before the INSERT, is UUID-shaped (so it passes
