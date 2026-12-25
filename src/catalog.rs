@@ -37,7 +37,7 @@ const DOI_PREFIX: &str = "https://doi.org/";
 /// hexadecimal digits in five hyphenated groups), the form an upload mints.
 /// Any other spelling, even of the same UUID, names no file.
 pub fn is_file_id(s: &str) -> bool {
-    s.len() == 36 && uuid::Uuid::try_parse(s).is_ok_and(|u| u.hyphenated().to_string() == s)
+    crate::store::is_uuid(s)
 }
 
 /// The IRI of the record of `file_id`, or `None` when the id is not a file

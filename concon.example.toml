@@ -1,6 +1,12 @@
 [server]
 host = "0.0.0.0"
 port = 3000
+# The public URL concon is served at. Required. Choose it once: user IRIs
+# are minted under it (<base_url>/_users/<uuid>) and changing it later
+# renames every user (see docs/deployment.org, "User identity"). A
+# development setup with `secure_cookies = false` may omit it and gets
+# http://<host>:<port>.
+base_url = "https://kg.example.org"
 # Mark the login session cookie `Secure` (sent over HTTPS only). Default true;
 # set to false only for local development over plain http://, otherwise the
 # browser never returns the cookie and login appears not to work.

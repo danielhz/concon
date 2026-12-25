@@ -42,7 +42,7 @@ Each uploaded file is a =mlipe:File= in the team's catalog dataset, named =https
 | =mlipe:fileName=      | Original filename from upload               | No       |
 | =mlipe:fileSize=      | File size in bytes (=xsd:integer=)          | No       |
 | =mlipe:mimeType=      | MIME type (=application/pdf=)               | No       |
-| =mlipe:uploadedBy=    | IRI of the user who uploaded                | No       |
+| =mlipe:uploadedBy=    | IRI of the user who uploaded (=<base_url>/_users/<uuid>=, see =deployment.org=, "User identity") | No       |
 | =mlipe:uploadedAt=    | Upload timestamp (=xsd:dateTime=)           | No       |
 | =dcterms:title=       | Title of the paper                          | Yes      |
 | =dcterms:creator=     | Author list                                 | Yes      |
@@ -75,7 +75,7 @@ Example catalog entry:
     mlipe:fileName "mlip-review-2026.pdf" ;
     mlipe:fileSize "2048000"^^xsd:integer ;
     mlipe:mimeType "application/pdf" ;
-    mlipe:uploadedBy <https://mlipe.2mia.org/users/alice> ;
+    mlipe:uploadedBy <https://kg.example.org/_users/3f1c9b2e-6d4a-4c0e-9a7b-2e8f5d1c0a44> ;
     mlipe:uploadedAt "2026-03-31T10:00:00+00:00"^^xsd:dateTime ;
     dcterms:title "A Review of Machine Learned Interatomic Potentials" ;
     dcterms:creator "Smith, J.; Doe, A." ;

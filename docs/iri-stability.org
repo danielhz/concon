@@ -18,6 +18,10 @@ The edge (nginx, or a w3id =.htaccess=) maps identity → serving. Concon serves
 3. *The serving host must never appear in a canonical IRI.* Changing hosts must cost nothing in published identifiers.
 4. *Preserve the hash/slash split.* A resource's =#=-IRIs are one negotiated document (the client strips the fragment, fetches the single resource, and jumps to the =#Term= section); only slash IRIs (e.g. =…/entity/{id}=) need per-resource dereferencing (303 + negotiation).
 
+* User IRIs are the deliberate exception
+
+A user is identified by =<base_url>/_users/<uuid>= (=server.base_url= in =concon.toml=), which is also the address of the user's page. These are concon's own identifiers, not a hosted resource's, and they are minted under the serving base on purpose so that a user IRI can be opened in a browser. The cost is the one rule 3 warns about: moving a deployment to another host changes its user IRIs. Hence =base_url= is chosen once per deployment, and =migrate --rebase-user-iris= rewrites every reference in concon's own stores if a move ever happens (=deployment.org=, "User identity"). Data graphs of datasets are never rewritten.
+
 * Content negotiation
 
 Concon performs =Accept=-based negotiation at its native URLs (HTML doc, Turtle, RDF/XML, and — where available — N-Triples/JSON-LD with =rel=alternate=). The edge only redirects; it does not negotiate.

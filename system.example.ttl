@@ -1,32 +1,47 @@
 @prefix mlipe: <https://mlipe.2mia.org/ontology#> .
+@prefix as: <https://www.w3.org/ns/activitystreams#> .
+
+# A seed is loaded only into an empty system store; stamp it with the
+# current schema version (migration::CURRENT_SCHEMA_VERSION), or the
+# server refuses to start.
+<https://mlipe.2mia.org/system> mlipe:schemaVersion 3 .
 
 # ── Teams ────────────────────────────────────────────────────────────
 # The root team has no parent; its admins can see all datasets.
 
 <https://mlipe.2mia.org/teams/root> a mlipe:Team ;
     mlipe:teamName "root" ;
-    mlipe:hasMember <https://mlipe.2mia.org/users/admin> ;
-    mlipe:hasAdmin <https://mlipe.2mia.org/users/admin> .
+    mlipe:hasMember <https://kg.example.org/_users/0d4a9e2c-5b7f-4c31-8e6a-1f2b3c4d5e6f> ;
+    mlipe:hasAdmin <https://kg.example.org/_users/0d4a9e2c-5b7f-4c31-8e6a-1f2b3c4d5e6f> .
 
 # Sub-teams reference their parent via mlipe:hasParentTeam.
 
 <https://mlipe.2mia.org/teams/materials> a mlipe:Team ;
     mlipe:teamName "materials" ;
     mlipe:hasParentTeam <https://mlipe.2mia.org/teams/root> ;
-    mlipe:hasMember <https://mlipe.2mia.org/users/alice> ;
-    mlipe:hasAdmin <https://mlipe.2mia.org/users/alice> .
+    mlipe:hasMember <https://kg.example.org/_users/3f1c9b2e-6d4a-4c0e-9a7b-2e8f5d1c0a44> ;
+    mlipe:hasAdmin <https://kg.example.org/_users/3f1c9b2e-6d4a-4c0e-9a7b-2e8f5d1c0a44> .
 
 # ── Users ────────────────────────────────────────────────────────────
+# A user IRI is <base_url>/_users/<uuid> (base_url from concon.toml), with
+# a random UUID: it carries nothing about the user. The username is
+# permanent; as:name is the display name pages show.
 # Replace the passwordHash with a real argon2id hash.
 # The default hash below corresponds to the password "admin".
 
-<https://mlipe.2mia.org/users/admin> a mlipe:User ;
+<https://kg.example.org/_users/0d4a9e2c-5b7f-4c31-8e6a-1f2b3c4d5e6f> a mlipe:User ;
     mlipe:username "admin" ;
     mlipe:passwordHash "$argon2id$v=19$m=19456,t=2,p=1$REPLACE_WITH_REAL_HASH" .
 
-<https://mlipe.2mia.org/users/alice> a mlipe:User ;
-    mlipe:username "alice" ;
+<https://kg.example.org/_users/3f1c9b2e-6d4a-4c0e-9a7b-2e8f5d1c0a44> a mlipe:User ;
+    mlipe:username "alice@example.org" ;
+    as:name "Alice" ;
     mlipe:passwordHash "$argon2id$v=19$m=19456,t=2,p=1$REPLACE_WITH_REAL_HASH" .
+
+# A deleted account leaves its username reserved:
+# <https://kg.example.org/_users/7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d> a mlipe:DeletedUser ;
+#     mlipe:username "former.member@example.org" ;
+#     mlipe:deletedAt "2026-12-25T12:00:00Z"^^<http://www.w3.org/2001/XMLSchema#dateTime> .
 
 # ── Datasets ─────────────────────────────────────────────────────────
 # Datasets are normally created via the web UI or the API.  The triples
@@ -48,7 +63,7 @@
 # Fine-grained access: a user holds a role in a team, and the role
 # permits specific actions (e.g. mlipe:QueryAction).
 
-# <https://mlipe.2mia.org/users/alice> mlipe:hasRole
+# <https://kg.example.org/_users/3f1c9b2e-6d4a-4c0e-9a7b-2e8f5d1c0a44> mlipe:hasRole
 #     <https://mlipe.2mia.org/roles/alice-materials-reader> .
 #
 # <https://mlipe.2mia.org/roles/alice-materials-reader>

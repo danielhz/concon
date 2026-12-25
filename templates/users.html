@@ -5,14 +5,16 @@
 {% block content %}
 <h1>Users</h1>
 {% if users %}
+    {# Issue #18: each user is shown by display name (or a neutral label); the username column exists only for viewers the username rule admits for every row (root admins). #}
     <table class="data-table">
         <thead>
-            <tr><th>Username</th><th>Teams</th></tr>
+            <tr><th>Name</th>{% if show_usernames %}<th>Username</th>{% endif %}<th>Teams</th></tr>
         </thead>
         <tbody>
             {% for u in users %}
             <tr>
-                <td><a href="/_users/{{ u.username }}">{{ u.username }}</a></td>
+                <td class="user-label">{% if u.href %}<a href="{{ u.href }}">{{ u.label }}</a>{% else %}{{ u.label }}{% endif %}</td>
+                {% if show_usernames %}<td class="user-username">{{ u.username }}</td>{% endif %}
                 <td>{{ u.teams }}</td>
             </tr>
             {% endfor %}

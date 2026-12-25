@@ -146,6 +146,13 @@ impl Principal {
         self.user_iri()
             .is_some_and(|iri| auth::is_root_admin(system, iri))
     }
+
+    /// The facts the user-display rules need about this principal
+    /// (`auth::may_see_username`): their IRI and whether they are a root
+    /// admin. Computed once per request and passed down.
+    pub fn viewer(&self, system: &Store) -> auth::Viewer<'_> {
+        auth::Viewer::new(self.user_iri(), self.is_root_admin(system))
+    }
 }
 
 /// Constant-time string comparison (length is not secret here; contents are).

@@ -23,19 +23,21 @@ use oxigraph::store::Store;
 use serde::Serialize;
 
 use super::ontology;
+use crate::access::Principal;
+use crate::auth::{self, Viewer};
 use crate::state::AppState;
 use crate::store::{
-    QUERY_TIMEOUT, escape_sparql_literal, sparql_query_union, sparql_query_union_timeout,
-    sparql_update,
+    ANNOTATIONS_GRAPH, DCTERMS_CREATOR, QUERY_TIMEOUT, escape_sparql_literal, is_uuid,
+    sparql_query_union, sparql_query_union_timeout, sparql_update,
 };
 
 // Epic H — annotations. An `oa:Annotation` per note, targeting the resource
-// IRI, kept in its own named graph (out of the ontology/KG graphs).
-const ANNOTATIONS_GRAPH: &str = "https://w3id.org/mlips/graph/annotations";
+// IRI, kept in its own named graph (out of the ontology/KG graphs:
+// `store::ANNOTATIONS_GRAPH`). The author is the user IRI
+// (`store::DCTERMS_CREATOR`, issue #18).
 const OA_ANNOTATION: &str = "http://www.w3.org/ns/oa#Annotation";
 const OA_HAS_TARGET: &str = "http://www.w3.org/ns/oa#hasTarget";
 const OA_HAS_BODY: &str = "http://www.w3.org/ns/oa#hasBody";
-const DCTERMS_CREATOR: &str = "http://purl.org/dc/terms/creator";
 const DCTERMS_CREATED: &str = "http://purl.org/dc/terms/created";
 /// Stamped on a note when its author edits it (issue #2); `dcterms:created`
 /// and `dcterms:creator` are never touched after creation.
@@ -416,38 +418,32 @@ fn mint_note_id() -> String {
 }
 
 /// Build the SPARQL Update that INSERTs one annotation with the IRI
-/// `…/annotation/<note_id>`. `subject_iri` must be pre-validated (a real IRI)
-/// and `note_id` server-minted by [`mint_note_id`]; `note`/`username` are
-/// escaped as string literals here and the timestamp (NOW) is taken
-/// server-side, so no client value reaches an IRI position.
-fn build_annotation_insert(subject_iri: &str, note: &str, username: &str, note_id: &str) -> String {
+/// `…/annotation/<note_id>`. `subject_iri` and `author_iri` must be
+/// pre-validated IRIs (the resource, and the session user's IRI — issue #18:
+/// the author is recorded as `dcterms:creator <user IRI>`, never as a name)
+/// and `note_id` server-minted by [`mint_note_id`]; `note` is escaped as a
+/// string literal here and the timestamp (NOW) is taken server-side, so no
+/// client value reaches an IRI position.
+fn build_annotation_insert(
+    subject_iri: &str,
+    note: &str,
+    author_iri: &str,
+    note_id: &str,
+) -> String {
     debug_assert!(is_uuid(note_id), "note ids are minted by mint_note_id");
+    debug_assert!(NamedNode::new(author_iri).is_ok(), "author is a user IRI");
     let body = escape_sparql_literal(note);
-    let creator = escape_sparql_literal(username);
     format!(
         r#"INSERT {{ GRAPH <{ANNOTATIONS_GRAPH}> {{
             <{ANNOTATION_BASE}{note_id}> <{RDF_TYPE}> <{OA_ANNOTATION}> ;
                  <{OA_HAS_TARGET}> <{subject_iri}> ;
                  <{OA_HAS_BODY}> "{body}" ;
-                 <{DCTERMS_CREATOR}> "{creator}" ;
+                 <{DCTERMS_CREATOR}> <{author_iri}> ;
                  <{DCTERMS_CREATED}> ?now .
         }} }} WHERE {{
             BIND(NOW() AS ?now)
         }}"#
     )
-}
-
-/// Whether `s` has the shape of a UUID (`8-4-4-4-12` hex digits), as minted
-/// by [`mint_note_id`] (and, before issue #9, by SPARQL `STRUUID()`). Every
-/// note the application created has such a local part; it is the only
-/// client-supplied value that may name a note.
-fn is_uuid(s: &str) -> bool {
-    let groups: Vec<&str> = s.split('-').collect();
-    groups.len() == 5
-        && groups
-            .iter()
-            .zip([8usize, 4, 4, 4, 12])
-            .all(|(g, len)| g.len() == len && g.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
 /// The note IRI for a client-supplied note id (the `<uuid>` of
@@ -469,14 +465,23 @@ struct AnnotationRow {
     /// (a note written outside the application), which also makes the note
     /// non-editable from the UI.
     id: String,
+    /// The author as the viewer may see them (issue #18): display name,
+    /// username (only for the author and root admins), a neutral label, or
+    /// `deleted user` / `unknown user`. Legacy notes that still carry a name
+    /// literal (written outside the application) show it as written.
     creator: String,
+    /// The author's page, when the author is a known, active user.
+    creator_href: Option<String>,
+    /// Whether the author's account was deleted (then nobody can edit).
+    creator_deleted: bool,
     created: String,
     /// `dcterms:modified` of the last edit, if the note was ever edited; the
     /// template shows it as "edited <date>" next to the timestamp.
     modified: Option<String>,
     /// Whether the viewer may edit/delete this note from the UI: they are
-    /// logged in as its author and the note has a usable `id`. UI only —
-    /// the POST handlers re-check authorship against the store.
+    /// logged in as its author (same user IRI), the author's account exists,
+    /// and the note has a usable `id`. UI only — the POST handlers re-check
+    /// authorship against the store.
     editable: bool,
     /// The note as written — Markdown source.
     body: String,
@@ -496,10 +501,38 @@ fn annotation_anchor(annotation_iri: &str, position: usize) -> String {
     if safe { format!("note-{local}") } else { format!("note-{position}") }
 }
 
+/// How a note's `dcterms:creator` term is shown to `viewer` and whether the
+/// viewer is that author: `(label, page, deleted, is_viewer)`. An IRI is a
+/// user looked up in the system store; a literal is a pre-v3 username kept
+/// as written (nobody matches it, so it is never editable).
+fn creator_view(
+    system: &Store,
+    creator: Option<&Term>,
+    viewer: &Viewer<'_>,
+) -> (String, Option<String>, bool, bool) {
+    match creator {
+        Some(Term::NamedNode(n)) => {
+            let record = auth::user_by_iri(system, n.as_str());
+            let is_viewer =
+                viewer.user_iri == Some(n.as_str()) && record.as_ref().is_some_and(|r| !r.deleted);
+            let v = auth::view_of(record.as_ref(), n.as_str(), viewer);
+            (v.label, v.href, v.deleted, is_viewer)
+        }
+        Some(Term::Literal(l)) => (l.value().to_string(), None, false, false),
+        _ => ("anonymous".to_string(), None, false, false),
+    }
+}
+
 /// Notes targeting `subject_iri`, oldest first (Epic H). Read from the
-/// dedicated annotations graph only. `viewer` is the logged-in username, if
-/// any; it only decides the UI-level `editable` flag of each row.
-fn annotations_of(store: &Store, subject_iri: &str, viewer: Option<&str>) -> Vec<AnnotationRow> {
+/// dedicated annotations graph only; authors are resolved in `system`.
+/// `viewer` decides how each author is labelled and the UI-level `editable`
+/// flag of each row.
+fn annotations_of(
+    store: &Store,
+    system: &Store,
+    subject_iri: &str,
+    viewer: &Viewer<'_>,
+) -> Vec<AnnotationRow> {
     let q = format!(
         r#"SELECT ?a ?body ?creator ?created ?modified WHERE {{
             GRAPH <{ANNOTATIONS_GRAPH}> {{
@@ -525,12 +558,15 @@ fn annotations_of(store: &Store, subject_iri: &str, viewer: Option<&str>) -> Vec
                 .filter(|local| is_uuid(local))
                 .unwrap_or("")
                 .to_string();
-            let creator = literal_value(sol.get("creator"));
-            let editable = !id.is_empty() && viewer.is_some() && creator.as_deref() == viewer;
+            let (creator, creator_href, creator_deleted, is_viewer) =
+                creator_view(system, sol.get("creator"), viewer);
+            let editable = !id.is_empty() && is_viewer;
             rows.push(AnnotationRow {
                 anchor: annotation_anchor(ann_iri, rows.len() + 1),
                 id,
-                creator: creator.unwrap_or_else(|| "anonymous".into()),
+                creator,
+                creator_href,
+                creator_deleted,
                 created: literal_value(sol.get("created")).unwrap_or_default(),
                 modified: literal_value(sol.get("modified")),
                 editable,
@@ -591,10 +627,10 @@ fn render_note_fragment(
     store: &Store,
     subject_iri: &str,
     note_id: &str,
-    viewer: &str,
+    viewer: &Viewer<'_>,
     url_prefix: &str,
 ) -> Response {
-    let Some(row) = annotations_of(store, subject_iri, Some(viewer))
+    let Some(row) = annotations_of(store, &state.store_manager.system, subject_iri, viewer)
         .into_iter()
         .find(|a| a.id == note_id)
     else {
@@ -640,8 +676,9 @@ pub enum NoteAction<'a> {
 /// The author recorded on a note attached to `subject_iri`: `None` when no
 /// such note targets that resource (unknown note, or a note of another
 /// resource — both 404 to the caller), `Some(None)` when the note carries no
-/// `dcterms:creator` (then nobody is its author).
-fn annotation_author(store: &Store, ann_iri: &str, subject_iri: &str) -> Option<Option<String>> {
+/// `dcterms:creator` (then nobody is its author). The author is a user IRI
+/// (issue #18); a pre-v3 name literal matches no user.
+fn annotation_author(store: &Store, ann_iri: &str, subject_iri: &str) -> Option<Option<Term>> {
     let q = format!(
         r#"SELECT ?creator WHERE {{
             GRAPH <{ANNOTATIONS_GRAPH}> {{
@@ -651,22 +688,21 @@ fn annotation_author(store: &Store, ann_iri: &str, subject_iri: &str) -> Option<
         }} LIMIT 1"#
     );
     match sparql_query_union(store, &q) {
-        Ok(QueryResults::Solutions(sols)) => sols
-            .flatten()
-            .next()
-            .map(|sol| literal_value(sol.get("creator"))),
+        Ok(QueryResults::Solutions(sols)) => {
+            sols.flatten().next().map(|sol| sol.get("creator").cloned())
+        }
         _ => None,
     }
 }
 
 /// SPARQL Update that replaces the text of one note and stamps
-/// `dcterms:modified` (replacing any earlier stamp). `ann_iri`/`subject_iri`
-/// are pre-validated IRIs, `text`/`username` are escaped as literals. The
-/// WHERE restates target and author, so even in a race the update can only
-/// touch a note that is attached to `subject_iri` and owned by `username`.
-fn build_annotation_edit(ann_iri: &str, subject_iri: &str, text: &str, username: &str) -> String {
+/// `dcterms:modified` (replacing any earlier stamp). `ann_iri`, `subject_iri`
+/// and `author_iri` are pre-validated IRIs, `text` is escaped as a literal.
+/// The WHERE restates target and author, so even in a race the update can
+/// only touch a note that is attached to `subject_iri` and owned by the user
+/// `author_iri`.
+fn build_annotation_edit(ann_iri: &str, subject_iri: &str, text: &str, author_iri: &str) -> String {
     let body = escape_sparql_literal(text);
-    let creator = escape_sparql_literal(username);
     format!(
         r#"DELETE {{ GRAPH <{ANNOTATIONS_GRAPH}> {{
             <{ann_iri}> <{OA_HAS_BODY}> ?old ; <{DCTERMS_MODIFIED}> ?oldmod .
@@ -677,7 +713,7 @@ fn build_annotation_edit(ann_iri: &str, subject_iri: &str, text: &str, username:
         WHERE {{
             GRAPH <{ANNOTATIONS_GRAPH}> {{
                 <{ann_iri}> <{OA_HAS_TARGET}> <{subject_iri}> ;
-                            <{DCTERMS_CREATOR}> "{creator}" ;
+                            <{DCTERMS_CREATOR}> <{author_iri}> ;
                             <{OA_HAS_BODY}> ?old .
                 OPTIONAL {{ <{ann_iri}> <{DCTERMS_MODIFIED}> ?oldmod }}
             }}
@@ -689,14 +725,13 @@ fn build_annotation_edit(ann_iri: &str, subject_iri: &str, text: &str, username:
 /// SPARQL Update that removes every triple of one note (the note as subject,
 /// in the annotations graph only), guarded by target and author like
 /// [`build_annotation_edit`].
-fn build_annotation_delete(ann_iri: &str, subject_iri: &str, username: &str) -> String {
-    let creator = escape_sparql_literal(username);
+fn build_annotation_delete(ann_iri: &str, subject_iri: &str, author_iri: &str) -> String {
     format!(
         r#"DELETE {{ GRAPH <{ANNOTATIONS_GRAPH}> {{ <{ann_iri}> ?p ?o }} }}
         WHERE {{
             GRAPH <{ANNOTATIONS_GRAPH}> {{
                 <{ann_iri}> <{OA_HAS_TARGET}> <{subject_iri}> ;
-                            <{DCTERMS_CREATOR}> "{creator}" ;
+                            <{DCTERMS_CREATOR}> <{author_iri}> ;
                             ?p ?o .
             }}
         }}"#
@@ -710,11 +745,12 @@ fn build_annotation_delete(ann_iri: &str, subject_iri: &str, username: &str) -> 
 /// decided here, against the store: 401 without a session, 404 when no note
 /// with that id is attached to `subject_iri` (malformed, unknown, or another
 /// resource's note — indistinguishable on purpose), 403 unless the session
-/// user is the stored `dcterms:creator`. Only that note's triples in the
-/// annotations graph are touched. With [`NoteReply::Redirect`] this redirects
-/// (PRG) back to the view, onto the edited note's anchor; with
-/// [`NoteReply::Fragment`] (issue #9) it returns the edited note rendered, or
-/// 204 after a delete.
+/// user's IRI is the stored `dcterms:creator` (identity, not name — issue
+/// #18; a note whose author was deleted is nobody's, and a pre-v3 name
+/// literal matches no one). Only that note's triples in the annotations
+/// graph are touched. With [`NoteReply::Redirect`] this redirects (PRG) back
+/// to the view, onto the edited note's anchor; with [`NoteReply::Fragment`]
+/// (issue #9) it returns the edited note rendered, or 204 after a delete.
 // Eight parameters: the seven of issue #2 plus the reply mode. Bundling them
 // into a request struct would only move the same names one level down.
 #[allow(clippy::too_many_arguments)]
@@ -723,7 +759,7 @@ pub async fn mutate_annotation(
     store: &Store,
     url_prefix: &str,
     subject_iri: &str,
-    username: Option<&str>,
+    principal: &Principal,
     note_id: &str,
     action: NoteAction<'_>,
     reply: NoteReply,
@@ -731,7 +767,7 @@ pub async fn mutate_annotation(
     if NamedNode::new(subject_iri).is_err() {
         return (StatusCode::BAD_REQUEST, "Malformed resource IRI").into_response();
     }
-    let Some(username) = username else {
+    let Some(user_iri) = principal.user_iri() else {
         return (StatusCode::UNAUTHORIZED, "Log in to edit or delete notes").into_response();
     };
     let Some(ann_iri) = annotation_iri_from_id(note_id) else {
@@ -740,13 +776,17 @@ pub async fn mutate_annotation(
     let Some(author) = annotation_author(store, &ann_iri, subject_iri) else {
         return (StatusCode::NOT_FOUND, "Unknown note").into_response();
     };
-    if author.as_deref() != Some(username) {
+    let system = &state.store_manager.system;
+    let is_author = matches!(&author, Some(Term::NamedNode(n)) if n.as_str() == user_iri)
+        && auth::user_by_iri(system, user_iri).is_some_and(|u| !u.deleted);
+    if !is_author {
         return (
             StatusCode::FORBIDDEN,
             "Only the author of a note can edit or delete it",
         )
             .into_response();
     }
+    let viewer = principal.viewer(system);
     let view_href = native_href(subject_iri, url_prefix);
     let update = match action {
         NoteAction::Edit { text } => {
@@ -774,9 +814,9 @@ pub async fn mutate_annotation(
                 )
                     .into_response();
             }
-            build_annotation_edit(&ann_iri, subject_iri, text, username)
+            build_annotation_edit(&ann_iri, subject_iri, text, user_iri)
         }
-        NoteAction::Delete => build_annotation_delete(&ann_iri, subject_iri, username),
+        NoteAction::Delete => build_annotation_delete(&ann_iri, subject_iri, user_iri),
     };
     match sparql_update(store, &update) {
         Ok(()) => match (reply, action) {
@@ -785,7 +825,7 @@ pub async fn mutate_annotation(
             }
             (NoteReply::Redirect, NoteAction::Delete) => Redirect::to(&view_href).into_response(),
             (NoteReply::Fragment, NoteAction::Edit { .. }) => {
-                render_note_fragment(state, store, subject_iri, note_id, username, url_prefix)
+                render_note_fragment(state, store, subject_iri, note_id, &viewer, url_prefix)
             }
             (NoteReply::Fragment, NoteAction::Delete) => StatusCode::NO_CONTENT.into_response(),
         },
@@ -802,8 +842,9 @@ pub async fn mutate_annotation(
 /// a logged-in session (both POST routes do — neither `_entity` nor `_view` is
 /// in the write-exempt list, so anonymous is redirected to login) and the
 /// read permission on the dataset (`store` comes from its grant, issue #17);
-/// `username` is that user. INSERTs an `oa:Annotation` into the annotations graph with the
-/// text/creator escaped and the timestamp taken server-side via SPARQL `NOW()`.
+/// `principal` is that user, recorded as the note's `dcterms:creator` by IRI
+/// (issue #18). INSERTs an `oa:Annotation` into the annotations graph with
+/// the text escaped and the timestamp taken server-side via SPARQL `NOW()`.
 /// The note id is minted here ([`mint_note_id`]), so with
 /// [`NoteReply::Redirect`] the PRG redirect lands on the new note's anchor
 /// (`#note-<uuid>`), and with [`NoteReply::Fragment`] (issue #9) the new note
@@ -813,13 +854,16 @@ pub async fn add_annotation_iri(
     store: &Store,
     url_prefix: &str,
     subject_iri: &str,
-    username: &str,
+    principal: &Principal,
     note: &str,
     reply: NoteReply,
 ) -> Response {
     if NamedNode::new(subject_iri).is_err() {
         return (StatusCode::BAD_REQUEST, "Malformed resource IRI").into_response();
     }
+    let Some(user_iri) = principal.user_iri().filter(|u| NamedNode::new(*u).is_ok()) else {
+        return (StatusCode::UNAUTHORIZED, "Log in to add a note").into_response();
+    };
     let note = note.trim();
     let view_href = native_href(subject_iri, url_prefix);
     if note.is_empty() {
@@ -841,14 +885,15 @@ pub async fn add_annotation_iri(
             .into_response();
     }
     let note_id = mint_note_id();
-    let update = build_annotation_insert(subject_iri, note, username, &note_id);
+    let update = build_annotation_insert(subject_iri, note, user_iri, &note_id);
     match sparql_update(store, &update) {
         Ok(()) => match reply {
             NoteReply::Redirect => {
                 Redirect::to(&format!("{view_href}#note-{note_id}")).into_response()
             }
             NoteReply::Fragment => {
-                render_note_fragment(state, store, subject_iri, &note_id, username, url_prefix)
+                let viewer = principal.viewer(&state.store_manager.system);
+                render_note_fragment(state, store, subject_iri, &note_id, &viewer, url_prefix)
             }
         },
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Insert error: {e}")).into_response(),
@@ -1116,7 +1161,7 @@ pub async fn serve_entity(
     url_prefix: &str,
     id: &str,
     headers: &HeaderMap,
-    username: Option<String>,
+    principal: &Principal,
     is_admin: bool,
     page: Option<u32>,
 ) -> Response {
@@ -1127,7 +1172,7 @@ pub async fn serve_entity(
         url_prefix,
         &subject_iri,
         headers,
-        username,
+        principal,
         is_admin,
         page,
     )
@@ -1147,11 +1192,12 @@ pub async fn serve_resource(
     url_prefix: &str,
     subject_iri: &str,
     headers: &HeaderMap,
-    username: Option<String>,
+    principal: &Principal,
     is_admin: bool,
     page: Option<u32>,
 ) -> Response {
     let format = negotiate_format(headers);
+    let username = principal.username();
 
     // Validate the IRI with oxigraph before it is interpolated into any SPARQL
     // (`<{subject_iri}>`): a valid IRI cannot contain the `<`/`>`/whitespace
@@ -1259,8 +1305,10 @@ pub async fn serve_resource(
             // the view; the add-note form is shown to any logged-in user, on
             // every resource/term view (the POST routes handle both
             // `_entity/{id}` and `_view?iri=`). The form posts to `self_href`.
-            let annotations = annotations_of(store, &subject_iri, username.as_deref());
-            let can_annotate = username.is_some();
+            let viewer = Viewer::new(principal.user_iri(), is_admin);
+            let annotations =
+                annotations_of(store, &state.store_manager.system, &subject_iri, &viewer);
+            let can_annotate = principal.is_logged_in();
 
             // Breadcrumb (Home / <team> / <dataset> / <entity>), same parts as
             // the ontology-doc chrome; the entity itself is the <h1> text.
@@ -1327,6 +1375,44 @@ pub async fn serve_resource(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::TEST_BASE_URL;
+
+    /// The IRI of the test user `name` in `system`, created on first use.
+    /// Notes name their author by IRI (issue #18), so every test author is a
+    /// real account of the system store.
+    fn user(system: &Store, name: &str) -> String {
+        match auth::user_by_username(system, name) {
+            Some(u) => u.iri,
+            None => auth::create_user(system, TEST_BASE_URL, name, "pw", None, None)
+                .unwrap()
+                .into_string(),
+        }
+    }
+
+    /// A logged-in principal for `name`, or anonymous for `None`.
+    fn who(system: &Store, name: Option<&str>) -> Principal {
+        match name {
+            Some(n) => Principal::user(&user(system, n), n),
+            None => Principal::Anonymous,
+        }
+    }
+
+    /// The notes on `subject` as `viewer` (a username, or `None` for an
+    /// anonymous visitor) sees them.
+    fn notes(
+        store: &Store,
+        system: &Store,
+        subject: &str,
+        viewer: Option<&str>,
+    ) -> Vec<AnnotationRow> {
+        let iri = viewer.map(|n| user(system, n));
+        annotations_of(store, system, subject, &Viewer::new(iri.as_deref(), false))
+    }
+
+    /// The notes as a root admin sees them: usernames are visible.
+    fn notes_as_admin(store: &Store, system: &Store, subject: &str) -> Vec<AnnotationRow> {
+        annotations_of(store, system, subject, &Viewer::new(None, true))
+    }
 
     #[test]
     fn test_short_form() {
@@ -1535,15 +1621,30 @@ mlips:usesFramework a owl:ObjectProperty .
     #[test]
     fn annotation_insert_and_read_roundtrip() {
         let store = Store::new().unwrap();
+        let sys = Store::new().unwrap();
         let entity = "https://w3id.org/mlips/entity/kumar2025";
         let note = "great work!\nsays \"me\" — needs \\escaping";
-        let upd = build_annotation_insert(entity, note, "alice", &mint_note_id());
+        let upd = build_annotation_insert(entity, note, &user(&sys, "alice"), &mint_note_id());
         sparql_update(&store, &upd).expect("annotation insert");
 
-        let rows = annotations_of(&store, entity, None);
+        let rows = notes(&store, &sys, entity, None);
         assert_eq!(rows.len(), 1, "one note should be stored and read back");
-        assert_eq!(rows[0].body, note, "note text preserved through escape/store");
-        assert_eq!(rows[0].creator, "alice");
+        assert_eq!(
+            rows[0].body, note,
+            "note text preserved through escape/store"
+        );
+        // The author is stored by IRI; an anonymous visitor sees a neutral
+        // label linking to the user's page, a root admin the username.
+        let alice = user(&sys, "alice");
+        assert!(rows[0].creator.starts_with("user "), "{}", rows[0].creator);
+        assert!(!rows[0].creator.contains("alice"));
+        assert_eq!(rows[0].creator_href, auth::user_page_path(&alice));
+        assert!(!rows[0].creator_deleted);
+        assert_eq!(notes_as_admin(&store, &sys, entity)[0].creator, "alice");
+        assert_eq!(
+            notes(&store, &sys, entity, Some("alice"))[0].creator,
+            "alice"
+        );
         assert!(!rows[0].created.is_empty(), "NOW() stamped a created time");
         // The anchor comes from the STRUUID-minted annotation IRI, and the
         // body is also served as rendered Markdown (newline → <br>, quotes
@@ -1555,7 +1656,7 @@ mlips:usesFramework a owl:ObjectProperty .
         assert!(html.contains("says \"me\""), "{html}");
 
         // Targets are isolated: a different entity has no notes.
-        assert!(annotations_of(&store, "https://w3id.org/mlips/entity/other", None).is_empty());
+        assert!(notes(&store, &sys, "https://w3id.org/mlips/entity/other", None).is_empty());
     }
 
     /// Epic H-ext: annotations round-trip for a non-entity (term/class) IRI
@@ -1564,13 +1665,19 @@ mlips:usesFramework a owl:ObjectProperty .
     #[test]
     fn annotation_roundtrip_on_a_term_iri() {
         let store = Store::new().unwrap();
+        let sys = Store::new().unwrap();
         let term = "https://w3id.org/mlips#Hyperparameter";
         sparql_update(
             &store,
-            &build_annotation_insert(term, "a note on a class", "bob", &mint_note_id()),
+            &build_annotation_insert(
+                term,
+                "a note on a class",
+                &user(&sys, "bob"),
+                &mint_note_id(),
+            ),
         )
         .expect("insert on term");
-        let rows = annotations_of(&store, term, None);
+        let rows = notes_as_admin(&store, &sys, term);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].body, "a note on a class");
         assert_eq!(rows[0].creator, "bob");
@@ -1581,14 +1688,15 @@ mlips:usesFramework a owl:ObjectProperty .
     #[test]
     fn annotation_markdown_is_rendered_and_sanitised() {
         let store = Store::new().unwrap();
+        let sys = Store::new().unwrap();
         let term = "https://w3id.org/mlips#Method";
         let note = "see [the paper](https://example.org/p) and `run()` <script>alert(1)</script>";
         sparql_update(
             &store,
-            &build_annotation_insert(term, note, "bob", &mint_note_id()),
+            &build_annotation_insert(term, note, &user(&sys, "bob"), &mint_note_id()),
         )
         .expect("insert");
-        let rows = annotations_of(&store, term, None);
+        let rows = notes(&store, &sys, term, None);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].body, note, "raw Markdown source is stored untouched");
         let html = &rows[0].body_html;
@@ -1606,6 +1714,7 @@ mlips:usesFramework a owl:ObjectProperty .
         let state = AppState::new().unwrap();
         state.store_manager.create_dataset("t/d").unwrap();
         let store = state.store_manager.get_dataset("t/d").unwrap();
+        let sys = state.store_manager.system.clone();
         let subject = "https://w3id.org/mlips#Method";
         let too_long = "x".repeat(MAX_NOTE_BYTES + 1);
         let resp = add_annotation_iri(
@@ -1613,14 +1722,14 @@ mlips:usesFramework a owl:ObjectProperty .
             &store,
             "/t/_ds/d",
             subject,
-            "alice",
+            &who(&state.store_manager.system, Some("alice")),
             &too_long,
             NoteReply::Redirect,
         )
         .await;
         assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert!(
-            annotations_of(&store, subject, None).is_empty(),
+            notes(&store, &sys, subject, None).is_empty(),
             "nothing stored"
         );
 
@@ -1630,13 +1739,13 @@ mlips:usesFramework a owl:ObjectProperty .
             &store,
             "/t/_ds/d",
             subject,
-            "alice",
+            &who(&state.store_manager.system, Some("alice")),
             &at_cap,
             NoteReply::Redirect,
         )
         .await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-        assert_eq!(annotations_of(&store, subject, None).len(), 1);
+        assert_eq!(notes(&store, &sys, subject, None).len(), 1);
     }
 
     #[test]
@@ -2030,12 +2139,13 @@ mlips:usesFramework a owl:ObjectProperty .
         let state = AppState::new().unwrap();
         state.store_manager.create_dataset("t/d").unwrap();
         let store = state.store_manager.get_dataset("t/d").unwrap();
+        let sys = state.store_manager.system.clone();
         sparql_update(
             &store,
-            &build_annotation_insert(subject, text, author, &mint_note_id()),
+            &build_annotation_insert(subject, text, &user(&sys, author), &mint_note_id()),
         )
         .expect("insert");
-        let rows = annotations_of(&store, subject, None);
+        let rows = notes(&store, &sys, subject, None);
         assert_eq!(rows.len(), 1);
         let id = rows[0].id.clone();
         assert!(is_uuid(&id), "STRUUID-minted id: {id}");
@@ -2060,7 +2170,7 @@ mlips:usesFramework a owl:ObjectProperty .
     #[test]
     fn uuid_shape_is_checked_strictly() {
         assert!(is_uuid("0b1c2d3e-4f50-4617-8899-aabbccddeeff"));
-        assert!(is_uuid("0B1C2D3E-4F50-4617-8899-AABBCCDDEEFF"));
+        assert!(!is_uuid("0B1C2D3E-4F50-4617-8899-AABBCCDDEEFF")); // canonical form only
         assert!(!is_uuid(""));
         assert!(!is_uuid("0b1c2d3e-4f50-4617-8899-aabbccddeef")); // short
         assert!(!is_uuid("0b1c2d3e-4f50-4617-8899-aabbccddeefg")); // non-hex
@@ -2081,18 +2191,19 @@ mlips:usesFramework a owl:ObjectProperty .
         let subject = "https://w3id.org/mlips#Method";
         let (state, id) = state_with_note(subject, "alice", "first *draft*");
         let store = state.store_manager.get_dataset("t/d").unwrap();
-        let before = annotations_of(&store, subject, Some("alice")).remove(0);
+        let sys = state.store_manager.system.clone();
+        let before = notes(&store, &sys, subject, Some("alice")).remove(0);
         assert!(before.editable);
         assert!(before.modified.is_none());
-        assert!(!annotations_of(&store, subject, Some("bob"))[0].editable);
-        assert!(!annotations_of(&store, subject, None)[0].editable);
+        assert!(!notes(&store, &sys, subject, Some("bob"))[0].editable);
+        assert!(!notes(&store, &sys, subject, None)[0].editable);
 
         let resp = mutate_annotation(
             &state,
             &store,
             "/t/_ds/d",
             subject,
-            Some("alice"),
+            &who(&state.store_manager.system, Some("alice")),
             &id,
             NoteAction::Edit {
                 text: "  final \"text\" with `code`\n",
@@ -2107,7 +2218,7 @@ mlips:usesFramework a owl:ObjectProperty .
             .to_string();
         assert!(location.ends_with(&format!("#note-{id}")), "{location}");
 
-        let rows = annotations_of(&store, subject, Some("alice"));
+        let rows = notes(&store, &sys, subject, Some("alice"));
         assert_eq!(rows.len(), 1, "edit replaced the note, did not add one");
         let after = &rows[0];
         assert_eq!(
@@ -2137,7 +2248,7 @@ mlips:usesFramework a owl:ObjectProperty .
             &store,
             "/t/_ds/d",
             subject,
-            Some("alice"),
+            &who(&state.store_manager.system, Some("alice")),
             &id,
             NoteAction::Edit { text: "third" },
             NoteReply::Redirect,
@@ -2145,7 +2256,7 @@ mlips:usesFramework a owl:ObjectProperty .
         .await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
         assert_eq!(note_quad_count(&store, &id), 6);
-        assert_eq!(annotations_of(&store, subject, None)[0].body, "third");
+        assert_eq!(notes(&store, &sys, subject, None)[0].body, "third");
     }
 
     /// Only the stored `dcterms:creator` may edit or delete: another user is
@@ -2155,6 +2266,7 @@ mlips:usesFramework a owl:ObjectProperty .
         let subject = "https://w3id.org/mlips#Method";
         let (state, id) = state_with_note(subject, "alice", "alice's note");
         let store = state.store_manager.get_dataset("t/d").unwrap();
+        let sys = state.store_manager.system.clone();
         for (user, action, expected) in [
             (
                 Some("bob"),
@@ -2174,14 +2286,14 @@ mlips:usesFramework a owl:ObjectProperty .
                 &store,
                 "/t/_ds/d",
                 subject,
-                user,
+                &who(&state.store_manager.system, user),
                 &id,
                 action,
                 NoteReply::Redirect,
             )
             .await;
             assert_eq!(resp.status(), expected, "{user:?}");
-            let rows = annotations_of(&store, subject, None);
+            let rows = notes(&store, &sys, subject, None);
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].body, "alice's note");
             assert!(rows[0].modified.is_none());
@@ -2210,7 +2322,7 @@ mlips:usesFramework a owl:ObjectProperty .
                 &store,
                 "/t/_ds/d",
                 subject,
-                Some("alice"),
+                &who(&state.store_manager.system, Some("alice")),
                 bad,
                 NoteAction::Delete,
                 NoteReply::Redirect,
@@ -2224,7 +2336,7 @@ mlips:usesFramework a owl:ObjectProperty .
             &store,
             "/t/_ds/d",
             other,
-            Some("alice"),
+            &who(&state.store_manager.system, Some("alice")),
             &id,
             NoteAction::Edit { text: "moved?" },
             NoteReply::Redirect,
@@ -2236,7 +2348,7 @@ mlips:usesFramework a owl:ObjectProperty .
             &store,
             "/t/_ds/d",
             other,
-            Some("alice"),
+            &who(&state.store_manager.system, Some("alice")),
             &id,
             NoteAction::Delete,
             NoteReply::Redirect,
@@ -2260,7 +2372,7 @@ mlips:usesFramework a owl:ObjectProperty .
             &store,
             "/t/_ds/d",
             subject,
-            Some("anonymous"),
+            &who(&state.store_manager.system, Some("anonymous")),
             "0b1c2d3e-4f50-4617-8899-aabbccddeeff",
             NoteAction::Delete,
             NoteReply::Redirect,
@@ -2276,25 +2388,31 @@ mlips:usesFramework a owl:ObjectProperty .
         let subject = "https://w3id.org/mlips#Method";
         let (state, id) = state_with_note(subject, "alice", "to delete");
         let store = state.store_manager.get_dataset("t/d").unwrap();
+        let sys = state.store_manager.system.clone();
         sparql_update(
             &store,
-            &build_annotation_insert(subject, "alice keeps", "alice", &mint_note_id()),
+            &build_annotation_insert(
+                subject,
+                "alice keeps",
+                &user(&sys, "alice"),
+                &mint_note_id(),
+            ),
         )
         .unwrap();
         sparql_update(
             &store,
-            &build_annotation_insert(subject, "bob keeps", "bob", &mint_note_id()),
+            &build_annotation_insert(subject, "bob keeps", &user(&sys, "bob"), &mint_note_id()),
         )
         .unwrap();
         let total_before = store.len().unwrap();
-        assert_eq!(annotations_of(&store, subject, None).len(), 3);
+        assert_eq!(notes(&store, &sys, subject, None).len(), 3);
 
         let resp = mutate_annotation(
             &state,
             &store,
             "/t/_ds/d",
             subject,
-            Some("alice"),
+            &who(&state.store_manager.system, Some("alice")),
             &id,
             NoteAction::Delete,
             NoteReply::Redirect,
@@ -2317,7 +2435,7 @@ mlips:usesFramework a owl:ObjectProperty .
             total_before - 5,
             "exactly the note's five triples went"
         );
-        let rest: Vec<String> = annotations_of(&store, subject, None)
+        let rest: Vec<String> = notes(&store, &sys, subject, None)
             .into_iter()
             .map(|r| r.body)
             .collect();
@@ -2329,7 +2447,7 @@ mlips:usesFramework a owl:ObjectProperty .
             &store,
             "/t/_ds/d",
             subject,
-            Some("alice"),
+            &who(&state.store_manager.system, Some("alice")),
             &id,
             NoteAction::Delete,
             NoteReply::Redirect,
@@ -2346,6 +2464,7 @@ mlips:usesFramework a owl:ObjectProperty .
         let subject = "https://w3id.org/mlips#Method";
         let (state, id) = state_with_note(subject, "alice", "short");
         let store = state.store_manager.get_dataset("t/d").unwrap();
+        let sys = state.store_manager.system.clone();
 
         let too_long = "x".repeat(MAX_NOTE_BYTES + 1);
         let resp = mutate_annotation(
@@ -2353,14 +2472,14 @@ mlips:usesFramework a owl:ObjectProperty .
             &store,
             "/t/_ds/d",
             subject,
-            Some("alice"),
+            &who(&state.store_manager.system, Some("alice")),
             &id,
             NoteAction::Edit { text: &too_long },
             NoteReply::Redirect,
         )
         .await;
         assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        let row = annotations_of(&store, subject, None).remove(0);
+        let row = notes(&store, &sys, subject, None).remove(0);
         assert_eq!(row.body, "short");
         assert!(row.modified.is_none());
 
@@ -2369,14 +2488,14 @@ mlips:usesFramework a owl:ObjectProperty .
             &store,
             "/t/_ds/d",
             subject,
-            Some("alice"),
+            &who(&state.store_manager.system, Some("alice")),
             &id,
             NoteAction::Edit { text: "   \n\t " },
             NoteReply::Redirect,
         )
         .await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-        let row = annotations_of(&store, subject, None).remove(0);
+        let row = notes(&store, &sys, subject, None).remove(0);
         assert_eq!(row.body, "short", "empty edit is a no-op");
         assert!(row.modified.is_none());
 
@@ -2386,16 +2505,64 @@ mlips:usesFramework a owl:ObjectProperty .
             &store,
             "/t/_ds/d",
             subject,
-            Some("alice"),
+            &who(&state.store_manager.system, Some("alice")),
             &id,
             NoteAction::Edit { text: &at_cap },
             NoteReply::Redirect,
         )
         .await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-        let row = annotations_of(&store, subject, None).remove(0);
+        let row = notes(&store, &sys, subject, None).remove(0);
         assert_eq!(row.body.len(), MAX_NOTE_BYTES);
         assert!(row.modified.is_some());
+    }
+
+    /// Issue #18: a note whose author's account was deleted reads "deleted
+    /// user", links nowhere, and can no longer be edited by anyone — not even
+    /// by a session that still carries the deleted user's IRI; the edit
+    /// check compares identities, so a new account with the same display
+    /// name is not the author either.
+    #[tokio::test]
+    async fn notes_of_a_deleted_author_are_frozen() {
+        let subject = "https://w3id.org/mlips#Method";
+        let (state, id) = state_with_note(subject, "alice", "by alice");
+        let sys = state.store_manager.system.clone();
+        let store = state.store_manager.get_dataset("t/d").unwrap();
+        let alice_iri = user(&sys, "alice");
+        let stale = Principal::user(&alice_iri, "alice");
+        assert!(notes(&store, &sys, subject, Some("alice"))[0].editable);
+
+        auth::delete_user(&sys, &alice_iri).unwrap();
+        for viewer in [None, Some("alice"), Some("bob")] {
+            let row = notes(&store, &sys, subject, viewer).remove(0);
+            assert_eq!(row.creator, "deleted user", "{viewer:?}");
+            assert!(row.creator_href.is_none() && row.creator_deleted);
+            assert!(!row.editable, "{viewer:?}");
+        }
+        assert_eq!(
+            notes_as_admin(&store, &sys, subject)[0].creator,
+            "deleted user"
+        );
+        for p in [
+            &stale,
+            &who(&sys, Some("bob")),
+            &Principal::user("https://kg.example.org/_users/x", "alice"),
+        ] {
+            let resp = mutate_annotation(
+                &state,
+                &store,
+                "/t/_ds/d",
+                subject,
+                p,
+                &id,
+                NoteAction::Edit { text: "hijack" },
+                NoteReply::Redirect,
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{p:?}");
+        }
+        assert_eq!(notes(&store, &sys, subject, None)[0].body, "by alice");
+        assert_eq!(note_quad_count(&store, &id), 5);
     }
 
     // ---- Issue #9: ids minted in Rust; redirect onto the anchor; fragments ----
@@ -2406,17 +2573,18 @@ mlips:usesFramework a owl:ObjectProperty .
     #[test]
     fn note_id_is_minted_before_insert() {
         let store = Store::new().unwrap();
+        let sys = Store::new().unwrap();
         let subject = "https://w3id.org/mlips/entity/kumar2025";
         let id = mint_note_id();
         assert!(is_uuid(&id), "{id}");
         assert_ne!(id, mint_note_id(), "fresh per note");
         sparql_update(
             &store,
-            &build_annotation_insert(subject, "hi", "alice", &id),
+            &build_annotation_insert(subject, "hi", &user(&sys, "alice"), &id),
         )
         .unwrap();
         assert_eq!(note_quad_count(&store, &id), 5, "the note's five triples");
-        let rows = annotations_of(&store, subject, Some("alice"));
+        let rows = notes(&store, &sys, subject, Some("alice"));
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, id);
         assert_eq!(rows[0].anchor, format!("note-{id}"));
@@ -2442,13 +2610,14 @@ mlips:usesFramework a owl:ObjectProperty .
         let state = AppState::new().unwrap();
         state.store_manager.create_dataset("t/d").unwrap();
         let store = state.store_manager.get_dataset("t/d").unwrap();
+        let sys = state.store_manager.system.clone();
         let subject = "https://w3id.org/mlips/entity/kumar2025";
         let resp = add_annotation_iri(
             &state,
             &store,
             "/t/_ds/d",
             subject,
-            "alice",
+            &who(&state.store_manager.system, Some("alice")),
             "a note",
             NoteReply::Redirect,
         )
@@ -2461,7 +2630,7 @@ mlips:usesFramework a owl:ObjectProperty .
         let (back, id) = location.split_once("#note-").expect("anchor");
         assert_eq!(back, "/t/_ds/d/_entity/kumar2025");
         assert!(is_uuid(id), "{id}");
-        let rows = annotations_of(&store, subject, None);
+        let rows = notes(&store, &sys, subject, None);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, id);
     }
@@ -2473,13 +2642,14 @@ mlips:usesFramework a owl:ObjectProperty .
         let state = AppState::new().unwrap();
         state.store_manager.create_dataset("t/d").unwrap();
         let store = state.store_manager.get_dataset("t/d").unwrap();
+        let sys = state.store_manager.system.clone();
         let subject = "https://w3id.org/mlips/entity/kumar2025";
         let resp = add_annotation_iri(
             &state,
             &store,
             "/t/_ds/d",
             subject,
-            "alice",
+            &who(&state.store_manager.system, Some("alice")),
             "a *note*",
             NoteReply::Fragment,
         )
@@ -2508,7 +2678,7 @@ mlips:usesFramework a owl:ObjectProperty .
             li.contains(r#"action="/t/_ds/d/_entity/kumar2025""#),
             "{li}"
         );
-        let id = annotations_of(&store, subject, None)[0].id.clone();
+        let id = notes(&store, &sys, subject, None)[0].id.clone();
         assert!(li.contains(&format!(r#"id="note-{id}""#)));
 
         let resp = mutate_annotation(
@@ -2516,7 +2686,7 @@ mlips:usesFramework a owl:ObjectProperty .
             &store,
             "/t/_ds/d",
             subject,
-            Some("alice"),
+            &who(&state.store_manager.system, Some("alice")),
             &id,
             NoteAction::Edit { text: "edited" },
             NoteReply::Fragment,
@@ -2535,7 +2705,7 @@ mlips:usesFramework a owl:ObjectProperty .
             &store,
             "/t/_ds/d",
             subject,
-            Some("alice"),
+            &who(&state.store_manager.system, Some("alice")),
             &id,
             NoteAction::Delete,
             NoteReply::Fragment,

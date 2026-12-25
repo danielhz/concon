@@ -169,11 +169,12 @@
     {% if is_team_admin %}
     <div class="tabs-panel" id="members">
         {% if members %}
+        {# Issue #18: members by display name; the username column only for root admins. #}
         <table class="hover">
-            <thead><tr><th>Username</th></tr></thead>
+            <thead><tr><th>Name</th>{% if is_admin %}<th>Username</th>{% endif %}</tr></thead>
             <tbody>
                 {% for m in members %}
-                <tr><td><a href="/_users/{{ m.username }}">{{ m.username }}</a></td></tr>
+                <tr><td class="user-label">{% if m.href %}<a href="{{ m.href }}">{{ m.label }}</a>{% else %}{{ m.label }}{% endif %}</td>{% if is_admin %}<td class="user-username">{{ m.username }}</td>{% endif %}</tr>
                 {% endfor %}
             </tbody>
         </table>

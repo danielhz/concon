@@ -112,6 +112,24 @@ pub const DOC_INDEX_FILE: &str = "index.xhtml";
 pub const MLIPE_NS: &str = "https://mlipe.2mia.org/ontology#";
 /// IRI prefix of dataset resources in the system store (`…/datasets/<name>`).
 pub const DATASET_IRI_PREFIX: &str = "https://mlipe.2mia.org/datasets/";
+/// The ActivityStreams namespace; concon uses `as:name` for a user's display
+/// name (issue #18).
+pub const AS_NS: &str = "https://www.w3.org/ns/activitystreams#";
+/// The named graph, in every dataset, that holds the discussion notes
+/// (`oa:Annotation`s). Shared by the note routes and the migrations.
+pub const ANNOTATIONS_GRAPH: &str = "https://w3id.org/mlips/graph/annotations";
+/// `dcterms:creator`: the author of a note, as its user IRI (issue #18;
+/// before schema version 3 it was the username as a literal).
+pub const DCTERMS_CREATOR: &str = "http://purl.org/dc/terms/creator";
+
+/// Whether `s` is a UUID in its canonical form (`8-4-4-4-12` lowercase hex
+/// digits), exactly as `uuid::Uuid::new_v4().to_string()` mints ids for
+/// notes, users and files. The only client-supplied value that may name one
+/// of them is a string that passes this check; callers that want to accept
+/// an upper-case spelling lowercase it first.
+pub fn is_uuid(s: &str) -> bool {
+    s.len() == 36 && uuid::Uuid::try_parse(s).is_ok_and(|u| u.hyphenated().to_string() == s)
+}
 
 /// Upper bound on the length of one dataset/team name segment.
 pub const MAX_NAME_SEGMENT_LEN: usize = 128;

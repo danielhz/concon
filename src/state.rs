@@ -21,7 +21,13 @@ pub struct AppState {
     /// `server.secure_cookies` in `concon.toml`). `true` everywhere except
     /// local plain-HTTP development.
     pub secure_cookies: bool,
+    /// The public URL concon is served at (`server.base_url`, normalised: no
+    /// trailing slash). User IRIs are minted under it (issue #18).
+    pub base_url: String,
 }
+
+/// The base URL of the in-memory test state ([`AppState::new`]).
+pub const TEST_BASE_URL: &str = "http://localhost:3000";
 
 /// Read the optional write-only ingest token from the environment.
 fn ingest_token_from_env() -> Option<String> {
@@ -46,6 +52,7 @@ impl AppState {
             grobid_url: String::new(),
             ingest_token: ingest_token_from_env(),
             secure_cookies: true,
+            base_url: TEST_BASE_URL.to_string(),
         })
     }
 
@@ -55,6 +62,7 @@ impl AppState {
         files_dir: &str,
         grobid_url: &str,
         secure_cookies: bool,
+        base_url: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let store_manager = StoreManager::new_persistent(data_dir)?;
 
@@ -72,6 +80,7 @@ impl AppState {
             grobid_url: grobid_url.to_string(),
             ingest_token: ingest_token_from_env(),
             secure_cookies,
+            base_url: base_url.to_string(),
         })
     }
 }

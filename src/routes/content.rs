@@ -52,18 +52,19 @@ impl NoteForm {
 
 /// Dispatch a note form POSTed to a resource view (`subject_iri`) of the
 /// granted dataset `store`: add a note (Epic H), or edit/delete one of the
-/// session user's notes (issue #2). `username` is the session user: both
+/// session user's notes (issue #2). `principal` is the session user: both
 /// POST routes require a login before dispatch (an anonymous caller is
-/// redirected or answered 401 in [`content_post`]), so it is always `Some`
-/// here — the `None` arms are defensive. `reply` is the redirect for a plain form POST, or the in-place fragment
-/// when the request carries `X-Concon-Fragment: note` (issue #9) — same
-/// authorization, limits and error statuses either way.
+/// redirected or answered 401 in [`content_post`]), so it is always logged
+/// in here — the anonymous arms are defensive. `reply` is the redirect for a
+/// plain form POST, or the in-place fragment when the request carries
+/// `X-Concon-Fragment: note` (issue #9) — same authorization, limits and
+/// error statuses either way.
 async fn note_form_post(
     state: &AppState,
     store: &Store,
     url_prefix: &str,
     subject_iri: &str,
-    username: Option<&str>,
+    principal: &Principal,
     body_str: &str,
     reply: entity::NoteReply,
 ) -> Response {
@@ -72,15 +73,15 @@ async fn note_form_post(
     let note_id = form.annotation.as_deref().unwrap_or_default();
     let action = match form.action.as_deref() {
         None | Some("") | Some("add") => {
-            let Some(username) = username else {
+            if !principal.is_logged_in() {
                 return axum::response::Redirect::to("/_login").into_response();
-            };
+            }
             return entity::add_annotation_iri(
                 state,
                 store,
                 url_prefix,
                 subject_iri,
-                username,
+                principal,
                 note,
                 reply,
             )
@@ -97,7 +98,7 @@ async fn note_form_post(
         store,
         url_prefix,
         subject_iri,
-        username,
+        principal,
         note_id,
         action,
         reply,
@@ -405,7 +406,7 @@ async fn content_get(
                             &url_prefix,
                             iri,
                             &headers,
-                            principal.username().map(str::to_string),
+                            &principal,
                             principal.is_root_admin(&state.store_manager.system),
                             page_param,
                         )
@@ -424,7 +425,7 @@ async fn content_get(
                             &url_prefix,
                             id,
                             &headers,
-                            principal.username().map(str::to_string),
+                            &principal,
                             principal.is_root_admin(&state.store_manager.system),
                             page_param,
                         )
@@ -759,7 +760,7 @@ async fn content_post(
                         dataset.store(),
                         &url_prefix,
                         &subject_iri,
-                        principal.username(),
+                        &principal,
                         &body_str,
                         note_reply,
                     )
@@ -1507,11 +1508,21 @@ mod tests {
             }"#,
         )
         .unwrap();
+        // Sessions of real accounts: a note names its author by IRI (issue
+        // #18) and the edit check looks the author up in the system store.
         let cookie = |user: &str| {
-            let id = state.session_store.create_session(
-                user.to_string(),
-                format!("<https://mlipe.2mia.org/users/{user}>"),
-            );
+            let iri = crate::auth::create_user(
+                &state.store_manager.system,
+                &state.base_url,
+                user,
+                "h",
+                None,
+                None,
+            )
+            .unwrap();
+            let id = state
+                .session_store
+                .create_session(user.to_string(), format!("<{}>", iri.as_str()));
             Cookie::new("mlipe_session", id)
         };
         let alice = cookie("alice");
@@ -1794,11 +1805,21 @@ mod tests {
             }"#,
         )
         .unwrap();
+        // Sessions of real accounts: a note names its author by IRI (issue
+        // #18) and the edit check looks the author up in the system store.
         let cookie = |user: &str| {
-            let id = state.session_store.create_session(
-                user.to_string(),
-                format!("<https://mlipe.2mia.org/users/{user}>"),
-            );
+            let iri = crate::auth::create_user(
+                &state.store_manager.system,
+                &state.base_url,
+                user,
+                "h",
+                None,
+                None,
+            )
+            .unwrap();
+            let id = state
+                .session_store
+                .create_session(user.to_string(), format!("<{}>", iri.as_str()));
             Cookie::new("mlipe_session", id)
         };
         let alice = cookie("alice");

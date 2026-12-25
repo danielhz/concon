@@ -11,10 +11,12 @@
 {% if success %}<div class="callout success">{{ success }}</div>{% endif %}
 
 <h2>Create user</h2>
+<p>The username is permanent: it cannot be changed later, and a deleted username is never available again. The display name is what other users see and can be changed at any time.</p>
 <form method="post" action="/_admin/users/new">
-    <div class="input-group" style="max-width: 480px;">
+    <div class="input-group" style="max-width: 720px;">
         <input class="input-group-field" type="text" name="username" placeholder="Username" required>
         <input class="input-group-field" type="password" name="password" placeholder="Password" required>
+        <input class="input-group-field" type="text" name="display_name" placeholder="Display name (optional)" maxlength="128">
         <div class="input-group-button">
             <button type="submit" class="button">Create</button>
         </div>
@@ -25,12 +27,13 @@
 {% if users %}
 <table class="hover">
     <thead>
-        <tr><th>Username</th><th>Teams</th><th>Actions</th></tr>
+        <tr><th>Username</th><th>Display name</th><th>Teams</th><th>Actions</th></tr>
     </thead>
     <tbody>
         {% for u in users %}
         <tr>
-            <td><a href="/_users/{{ u.username }}">{{ u.username }}</a></td>
+            <td class="user-username"><a href="{{ u.href }}">{{ u.username }}</a></td>
+            <td class="user-label">{{ u.display_name or '' }}</td>
             <td>{{ u.teams }}</td>
             <td>
                 <form method="post" action="/_admin/users/delete" class="inline-form"
@@ -45,6 +48,14 @@
 </table>
 {% else %}
 <p>No users found.</p>
+{% endif %}
+
+{% if reserved %}
+<h3>Reserved usernames</h3>
+<p>These usernames belonged to deleted accounts and cannot be registered again.</p>
+<ul class="reserved-usernames">
+    {% for name in reserved %}<li><code>{{ name }}</code></li>{% endfor %}
+</ul>
 {% endif %}
 
 <h2>Migrate users</h2>
@@ -65,9 +76,10 @@
   {% if import_report.version_mismatch %}
   <p class="callout warning">Version mismatch: bundle schema v{{ import_report.bundle_schema_version }} vs this instance v{{ import_report.target_schema_version }} (concon {{ import_report.concon_version }}). Users still import safely (username + hash are version-stable); review before importing teams/datasets.</p>
   {% endif %}
-  <p>{% if import_report.applied %}Added{% else %}Would add{% endif %} <strong>{{ import_report.add_count }}</strong>, skipped (already present) <strong>{{ import_report.skip_count }}</strong>, rejected <strong>{{ import_report.reject_count }}</strong>.</p>
+  <p>{% if import_report.applied %}Added{% else %}Would add{% endif %} <strong>{{ import_report.add_count }}</strong>, skipped (already present) <strong>{{ import_report.skip_count }}</strong>, refused (username reserved by a deleted account) <strong>{{ import_report.reserved_count }}</strong>, rejected <strong>{{ import_report.reject_count }}</strong>.</p>
   {% if import_report.to_add %}<p><strong>{% if import_report.applied %}Added{% else %}To add{% endif %}:</strong> {{ import_report.to_add | join(", ") }}</p>{% endif %}
   {% if import_report.skipped_existing %}<p><strong>Skipped:</strong> {{ import_report.skipped_existing | join(", ") }}</p>{% endif %}
+  {% if import_report.reserved %}<p><strong>Refused (reserved):</strong> {{ import_report.reserved | join(", ") }}</p>{% endif %}
   {% if import_report.rejected %}<p><strong>Rejected (invalid username / empty hash):</strong> {{ import_report.rejected | join(", ") }}</p>{% endif %}
 </div>
 {% endif %}

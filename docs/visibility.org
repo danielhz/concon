@@ -27,13 +27,4 @@ The complete read rules — for the three visibility levels, for team files, and
 
 * User visibility
 
-Users also have visibility settings that control who can see their profiles:
-
-- *Public* -- profile visible to anyone, including non-authenticated visitors.
-- *Logged users only* -- profile visible only to authenticated users.
-- *Private* -- profile visible only to the user themselves and root team
-  admins.
-
-The users list page (=/_users=) respects these settings, filtering the
-displayed users according to the viewer's authentication status and
-privileges.
+User pages (=/_users/<id>=) and the users list (=/_users=) are public. What they reveal about a person is governed by the username rule in =access.org= ("Who sees a username"): the display name is shown to everyone, the username only to the user themself and to root admins. Per-user profile visibility levels (public / logged-in / private) are not implemented.

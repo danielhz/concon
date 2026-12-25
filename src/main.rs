@@ -11,13 +11,26 @@ async fn main() {
 
     let cfg = config::load_or_create().expect("Failed to load config");
 
-    config::ensure_system_data(&cfg.store.system_data).expect("Failed to ensure system data file");
+    // The base URL is required (issue #18): user IRIs are minted under it.
+    // The error names the setting and shows the line to add.
+    let base_url = match cfg.base_url() {
+        Ok(url) => url,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+    tracing::info!("Base URL: {base_url} (user IRIs: {base_url}/_users/<uuid>)");
+
+    config::ensure_system_data(&cfg.store.system_data, &base_url)
+        .expect("Failed to ensure system data file");
 
     let app_state = state::AppState::new_persistent(
         &cfg.store.data_dir,
         &cfg.store.files_dir,
         &cfg.grobid.url,
         cfg.server.secure_cookies,
+        &base_url,
     )
     .expect("Failed to initialize application state");
     if !cfg.server.secure_cookies {
@@ -38,6 +51,20 @@ async fn main() {
 
     migration::check_schema_version(&app_state.store_manager.system)
         .expect("Schema version mismatch");
+
+    // A user IRI outside `<base_url>/_users/` means the store was moved to
+    // another host (or `base_url` changed) without rebasing the IRIs: user
+    // pages by id will not resolve for them until `migrate --rebase-user-iris`.
+    let foreign = auth::users_not_under(&app_state.store_manager.system, &base_url);
+    if !foreign.is_empty() {
+        tracing::warn!(
+            "{} user IRI(s) are not under {base_url}/_users/ (e.g. {}); \
+             run `./target/release/migrate --rebase-user-iris` to move them \
+             under the configured base URL",
+            foreign.len(),
+            foreign[0]
+        );
+    }
 
     // Accounts that predate the username rule keep working (lookups treat the
     // username as data), but are reported so the operator can rename them;

@@ -1,9 +1,21 @@
 {% extends "base.html" %}
 
-{% block title %}Concon - {{ profile_username }}{% endblock %}
+{% block title %}Concon - {{ profile.label }}{% endblock %}
 
 {% block content %}
-<h1>{{ profile_username }}</h1>
+{# Issue #18: the page is addressed by the user's id; the username is shown only to the user and to root admins (auth::may_see_username), who may also set the display name. #}
+<h1 class="user-label">{{ profile.label }}</h1>
+{% if profile.username %}
+<p class="user-username">Username: <code>{{ profile.username }}</code></p>
+{% endif %}
+{% if can_edit_name %}
+<form method="post" action="{{ name_action }}" class="display-name-form">
+    <label>Display name
+        <input type="text" name="display_name" value="{{ display_name or '' }}" maxlength="128" placeholder="Shown instead of the username">
+    </label>
+    <button type="submit" class="button">Save display name</button>
+</form>
+{% endif %}
 
 <h2>Teams</h2>
 {% if teams %}

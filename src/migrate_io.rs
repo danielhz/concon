@@ -16,6 +16,7 @@
 
 use std::collections::HashSet;
 
+use oxigraph::model::NamedNode;
 use oxigraph::sparql::QueryResults;
 use oxigraph::store::Store;
 use serde::{Deserialize, Serialize};
@@ -31,12 +32,17 @@ use crate::store::{sparql_query, sparql_update};
 /// version.
 pub const CONCON_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// One exported user: its IRI, username, and argon2 password hash (PHC string).
+/// One exported user: its IRI, username, argon2 password hash (PHC string)
+/// and, since schema version 3, its display name. The IRI is informational:
+/// an import mints a fresh IRI under the target's base URL and keeps the
+/// bundle's as `mlipe:formerIri` (issue #18).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UserRecord {
     pub iri: String,
     pub username: String,
     pub password_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
 }
 
 /// A portable bundle of users, version-annotated for safe cross-version import.
@@ -77,6 +83,10 @@ pub struct UsersImportReport {
     pub to_add: Vec<String>,
     /// Usernames already present on the target — skipped (never clobbered).
     pub skipped_existing: Vec<String>,
+    /// Usernames reserved on the target by a deleted account — refused
+    /// (issue #18: a deleted username is never registered again).
+    #[serde(default)]
+    pub reserved: Vec<String>,
     /// Bundle entries rejected as malformed (empty/invalid username).
     pub rejected: Vec<String>,
     /// True once the additions have actually been written (false for a dry-run).
@@ -89,10 +99,12 @@ pub struct UsersImportReport {
 pub fn plan_users_import(
     bundle: &UsersBundle,
     existing_usernames: &HashSet<String>,
+    reserved_usernames: &HashSet<String>,
     target_schema_version: u32,
 ) -> UsersImportReport {
     let mut to_add = Vec::new();
     let mut skipped_existing = Vec::new();
+    let mut reserved = Vec::new();
     let mut rejected = Vec::new();
     let mut seen_in_bundle = HashSet::new();
 
@@ -102,6 +114,8 @@ pub fn plan_users_import(
             rejected.push(u.username.clone());
         } else if existing_usernames.contains(&name) {
             skipped_existing.push(name);
+        } else if reserved_usernames.contains(&name) {
+            reserved.push(name);
         } else if seen_in_bundle.contains(&name) {
             // Duplicate within the bundle itself — count once.
             skipped_existing.push(name);
@@ -117,6 +131,7 @@ pub fn plan_users_import(
         version_mismatch: bundle.schema_version != target_schema_version,
         to_add,
         skipped_existing,
+        reserved,
         rejected,
         applied: false,
     }
@@ -127,10 +142,12 @@ pub fn plan_users_import(
 pub fn export_users(store: &Store) -> UsersBundle {
     let q = r#"
         PREFIX mlipe: <https://mlipe.2mia.org/ontology#>
-        SELECT ?user ?username ?hash WHERE {
+        PREFIX as: <https://www.w3.org/ns/activitystreams#>
+        SELECT ?user ?username ?hash ?dn WHERE {
             ?user a mlipe:User ;
                   mlipe:username ?username ;
                   mlipe:passwordHash ?hash .
+            OPTIONAL { ?user as:name ?dn }
         } ORDER BY ?username
     "#;
     let mut users = Vec::new();
@@ -143,6 +160,10 @@ pub fn export_users(store: &Store) -> UsersBundle {
                     iri: user.to_string().trim_matches(|c| c == '<' || c == '>').to_string(),
                     username: lit(&username.to_string()),
                     password_hash: lit(&hash.to_string()),
+                    display_name: sol
+                        .get("dn")
+                        .map(|d| lit(&d.to_string()))
+                        .filter(|d| !d.trim().is_empty()),
                 });
             }
         }
@@ -163,18 +184,27 @@ fn lit(term_display: &str) -> String {
 }
 
 /// Apply a users import to the system store: add every planned `to_add` user
-/// (reconciled into the target's user-IRI scheme, keyed on username), preserving
-/// its argon2 hash, and enrol it in the root team. Returns the report with
-/// `applied = true`. Never touches an existing user (merge-not-replace).
-/// Users are written through `auth::create_user` (model API, validated
-/// username); a user the store refuses is moved from `to_add` to `rejected`.
+/// — a fresh IRI minted under `base_url`, the bundle's IRI kept as
+/// `mlipe:formerIri` (issue #18), keyed on username — preserving its argon2
+/// hash and display name, and enrol it in the root team. Returns the report
+/// with `applied = true`. Never touches an existing user (merge-not-replace)
+/// and never registers a reserved username. Users are written through
+/// `auth::create_user` (model API, validated username); a user the store
+/// refuses is moved from `to_add` to `rejected` (or `reserved`).
 pub fn apply_users_import(
     store: &Store,
+    base_url: &str,
     bundle: &UsersBundle,
     existing_usernames: &HashSet<String>,
+    reserved_usernames: &HashSet<String>,
     target_schema_version: u32,
 ) -> UsersImportReport {
-    let mut report = plan_users_import(bundle, existing_usernames, target_schema_version);
+    let mut report = plan_users_import(
+        bundle,
+        existing_usernames,
+        reserved_usernames,
+        target_schema_version,
+    );
     let mut added = Vec::with_capacity(report.to_add.len());
     for name in std::mem::take(&mut report.to_add) {
         // The record is guaranteed present + valid by the plan.
@@ -183,8 +213,20 @@ pub fn apply_users_import(
             .iter()
             .find(|u| u.username.trim() == name.as_str());
         let Some(rec) = rec else { continue };
-        match auth::create_user(store, &name, rec.password_hash.trim(), Some(ROOT_TEAM_IRI)) {
+        // The bundle's IRI (minted by the exporting instance) is kept as the
+        // user's former IRI, in the same transaction as the account.
+        let former = NamedNode::new(rec.iri.trim()).ok();
+        match auth::create_user_with_former_iri(
+            store,
+            base_url,
+            &name,
+            rec.password_hash.trim(),
+            rec.display_name.as_deref(),
+            Some(ROOT_TEAM_IRI),
+            former.as_ref(),
+        ) {
             Ok(_) => added.push(name),
+            Err(auth::CreateUserError::Reserved(_)) => report.reserved.push(name),
             Err(_) => report.rejected.push(name),
         }
     }
@@ -569,7 +611,10 @@ pub fn apply_teams_import(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::USER_IRI_PREFIX;
+
+    const BASE: &str = "https://kg.example.org";
+    /// The IRI scheme of a pre-v3 instance's export.
+    const OLD_USERS: &str = "https://mlipe.2mia.org/users/";
 
     fn bundle(names: &[&str], version: u32) -> UsersBundle {
         UsersBundle::new(
@@ -577,9 +622,10 @@ mod tests {
             names
                 .iter()
                 .map(|n| UserRecord {
-                    iri: format!("{USER_IRI_PREFIX}{n}"),
+                    iri: format!("{OLD_USERS}{n}"),
                     username: n.to_string(),
                     password_hash: "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA".to_string(),
+                    display_name: None,
                 })
                 .collect(),
         )
@@ -587,15 +633,26 @@ mod tests {
 
     #[test]
     fn plan_merges_not_replaces_and_flags_version() {
-        let b = bundle(&["alice", "bob", "carol"], 1);
+        let b = bundle(&["alice", "bob", "carol", "dave"], 1);
         let existing: HashSet<String> = ["bob".to_string()].into_iter().collect();
-        let r = plan_users_import(&b, &existing, 2);
+        let reserved: HashSet<String> = ["dave".to_string()].into_iter().collect();
+        let r = plan_users_import(&b, &existing, &reserved, 2);
         assert_eq!(r.to_add, vec!["alice", "carol"]);
         assert_eq!(r.skipped_existing, vec!["bob"]); // never clobbered
+        assert_eq!(r.reserved, vec!["dave"]); // a deleted username is never registered again
         assert!(r.version_mismatch); // bundle v1 vs target v2
         assert!(!r.applied); // dry-run
         assert_eq!(r.bundle_schema_version, 1);
         assert_eq!(r.target_schema_version, 2);
+    }
+
+    /// A pre-v3 bundle (no `display_name` field) still parses.
+    #[test]
+    fn old_bundles_parse() {
+        let json = r#"{"kind":"users","schema_version":2,"concon_version":"0.3.3",
+            "users":[{"iri":"https://mlipe.2mia.org/users/alice","username":"alice","password_hash":"$argon2id$x"}]}"#;
+        let b: UsersBundle = serde_json::from_str(json).unwrap();
+        assert_eq!(b.users[0].display_name, None);
     }
 
     #[test]
@@ -605,14 +662,16 @@ mod tests {
             iri: "x".into(),
             username: "bad name/../x".into(),
             password_hash: "h".into(),
+            display_name: None,
         });
         b.users.push(UserRecord {
             iri: "y".into(),
             username: "nohash".into(),
             password_hash: "   ".into(),
+            display_name: None,
         });
         let existing = HashSet::new();
-        let r = plan_users_import(&b, &existing, 2);
+        let r = plan_users_import(&b, &existing, &HashSet::new(), 2);
         assert_eq!(r.to_add, vec!["ok"]); // duplicate counted once
         assert_eq!(r.skipped_existing, vec!["ok"]); // second "ok" skipped as dup
         assert!(r.rejected.contains(&"bad name/../x".to_string()));
@@ -639,30 +698,62 @@ mod tests {
         sparql_update(
             &src,
             r#"PREFIX mlipe: <https://mlipe.2mia.org/ontology#>
+            PREFIX as: <https://www.w3.org/ns/activitystreams#>
             INSERT DATA {
                 <https://mlipe.2mia.org/users/alice> a mlipe:User ;
-                    mlipe:username "alice" ; mlipe:passwordHash "$argon2id$AAA" .
+                    mlipe:username "alice" ; mlipe:passwordHash "$argon2id$AAA" ; as:name "Alice L." .
                 <https://mlipe.2mia.org/users/bob> a mlipe:User ;
                     mlipe:username "bob" ; mlipe:passwordHash "$argon2id$BBB" .
+                <https://mlipe.2mia.org/users/gone> a mlipe:DeletedUser ;
+                    mlipe:username "gone" .
             }"#,
         )
         .unwrap();
         let b = export_users(&src);
-        assert_eq!(b.users.len(), 2);
-        assert!(b.users.iter().any(|u| u.username == "alice" && u.password_hash == "$argon2id$AAA"));
+        assert_eq!(b.users.len(), 2, "deleted accounts are not exported");
+        let alice = b.users.iter().find(|u| u.username == "alice").unwrap();
+        assert_eq!(alice.password_hash, "$argon2id$AAA");
+        assert_eq!(alice.display_name.as_deref(), Some("Alice L."));
 
         let target = Store::new().unwrap();
+        // The target reserves `bob` (a deleted account there).
+        auth::reserve_username(&target, BASE, "bob").unwrap();
         let existing = HashSet::new();
-        let r = apply_users_import(&target, &b, &existing, b.schema_version);
+        let reserved: HashSet<String> = ["bob".to_string()].into_iter().collect();
+        let r = apply_users_import(&target, BASE, &b, &existing, &reserved, b.schema_version);
         assert!(r.applied);
-        assert_eq!(r.to_add.len(), 2);
+        assert_eq!(r.to_add, vec!["alice"]);
+        assert_eq!(r.reserved, vec!["bob"]);
         let after = export_users(&target);
-        assert_eq!(after.users.len(), 2);
+        assert_eq!(after.users.len(), 1);
+        // The imported user got a fresh IRI under the target's base URL, the
+        // bundle's IRI as its former IRI, and its display name.
+        let rec = auth::user_by_username(&target, "alice").unwrap();
+        assert!(
+            rec.iri.starts_with("https://kg.example.org/_users/"),
+            "{}",
+            rec.iri
+        );
+        assert_eq!(
+            rec.former_iris,
+            vec!["https://mlipe.2mia.org/users/alice".to_string()]
+        );
+        assert_eq!(rec.display_name.as_deref(), Some("Alice L."));
         // Re-import is idempotent (all now existing → skipped).
         let existing2: HashSet<String> = after.users.iter().map(|u| u.username.clone()).collect();
-        let r2 = apply_users_import(&target, &b, &existing2, b.schema_version);
+        let r2 = apply_users_import(&target, BASE, &b, &existing2, &reserved, b.schema_version);
         assert!(r2.to_add.is_empty());
-        assert_eq!(export_users(&target).users.len(), 2);
+        assert_eq!(export_users(&target).users.len(), 1);
+        // Without the reserved set, the store itself still refuses the name.
+        let r3 = apply_users_import(
+            &target,
+            BASE,
+            &b,
+            &existing2,
+            &HashSet::new(),
+            b.schema_version,
+        );
+        assert_eq!(r3.reserved, vec!["bob"]);
     }
 
     #[test]
