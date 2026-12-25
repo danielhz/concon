@@ -11,7 +11,7 @@ use oxigraph::model::{
 use oxigraph::sparql::QueryResults;
 use oxigraph::store::Store;
 
-use crate::store::{MLIPE_NS, is_valid_name_segment, sparql_query};
+use crate::store::{AS_NS, MLIPE_NS, is_uuid, is_valid_name_segment, sparql_query};
 
 pub fn hash_password(password: &str) -> String {
     let salt = SaltString::generate(&mut OsRng);
@@ -120,10 +120,16 @@ pub struct TeamInfo {
     pub name: String,
 }
 
-/// IRI prefix under which user IRIs are minted: `<USER_IRI_PREFIX><username>`.
-pub const USER_IRI_PREFIX: &str = "https://mlipe.2mia.org/users/";
+/// Path under the base URL where user IRIs and user pages live:
+/// `<base_url>/_users/<uuid>` (issue #18). A user IRI is never derived from
+/// the username: it is minted by [`mint_user_iri`].
+pub const USERS_PATH: &str = "/_users/";
 /// Upper bound on a username's length, in bytes.
 pub const MAX_USERNAME_LEN: usize = 128;
+/// Upper bound on a display name's length, in characters.
+pub const MAX_DISPLAY_NAME_LEN: usize = 128;
+/// `xsd:dateTime`, the datatype of `mlipe:deletedAt`.
+const XSD_DATE_TIME: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
 /// IRI prefix under which team IRIs are minted: `<TEAM_IRI_PREFIX><path>`,
 /// where `<path>` is the team's `/`-joined name path from the root team
 /// (`materials/atomistic`); the root team itself is [`ROOT_TEAM_IRI`].
@@ -147,13 +153,27 @@ const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 /// users import, maintenance binaries). Lookups deliberately do not enforce
 /// it: they match the username as a literal *value* through the model API, so
 /// an account that predates the rule keeps logging in. [`invalid_usernames`]
-/// reports such accounts.
+/// reports such accounts. A UUID-shaped name is refused too: `/_users/<x>`
+/// takes a UUID as a user id and anything else as a username, so the two
+/// must not overlap.
 pub fn is_valid_username(u: &str) -> bool {
     !u.is_empty()
         && u.len() <= MAX_USERNAME_LEN
         && !u.starts_with('.')
         && u.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '@'))
+        && !is_uuid(u)
+}
+
+/// Whether `name` may be stored as a display name: non-empty once trimmed,
+/// at most [`MAX_DISPLAY_NAME_LEN`] characters, no control characters. It is
+/// only ever a literal value (model API) and HTML-escaped by the templates,
+/// so any other character is fine.
+pub fn is_valid_display_name(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty()
+        && name.chars().count() <= MAX_DISPLAY_NAME_LEN
+        && !name.chars().any(char::is_control)
 }
 
 /// Whether `name` is a well-formed team name. A team name is one segment of
@@ -213,19 +233,48 @@ impl std::fmt::Display for CreateTeamError {
 
 impl std::error::Error for CreateTeamError {}
 
-/// The user IRI for `username`, minted under [`USER_IRI_PREFIX`]. Fails unless
-/// the username passes [`is_valid_username`], so the IRI is always well-formed.
-pub fn user_iri_for(username: &str) -> Result<NamedNode, String> {
-    if !is_valid_username(username) {
-        return Err(format!("Invalid username '{username}'"));
+/// Mint a fresh user IRI: `<base_url>/_users/<uuid>`, with a random UUID
+/// (version 4, lowercase hyphenated). Opaque — it carries nothing about the
+/// user — and unique; it is the user's permanent identifier and the address
+/// of their page (issue #18).
+pub fn mint_user_iri(base_url: &str) -> Result<NamedNode, String> {
+    let base = base_url.trim_end_matches('/');
+    NamedNode::new(format!("{base}{USERS_PATH}{}", uuid::Uuid::new_v4()))
+        .map_err(|e| e.to_string())
+}
+
+/// The user IRI a page id addresses under `base_url`, or `None` unless `id`
+/// is UUID-shaped — the only client-supplied value that may name a user.
+pub fn user_iri_for_id(base_url: &str, id: &str) -> Option<NamedNode> {
+    if !is_uuid(id) {
+        return None;
     }
-    NamedNode::new(format!("{USER_IRI_PREFIX}{username}")).map_err(|e| e.to_string())
+    NamedNode::new(format!("{}{USERS_PATH}{id}", base_url.trim_end_matches('/'))).ok()
+}
+
+/// The page path (`/_users/<uuid>`) of a user IRI minted by concon; `None`
+/// for an IRI of another shape (an account imported from a pre-v3 store that
+/// was not migrated, or a test fixture).
+pub fn user_page_path(iri: &str) -> Option<String> {
+    let iri = iri.trim_matches(|c| c == '<' || c == '>');
+    let (_, id) = iri.rsplit_once(USERS_PATH)?;
+    is_uuid(id).then(|| format!("{USERS_PATH}{id}"))
+}
+
+/// The user id of a concon-minted user IRI (its `<uuid>`), if it has one.
+pub fn user_id_of(iri: &str) -> Option<String> {
+    user_page_path(iri).map(|p| p[USERS_PATH.len()..].to_string())
 }
 
 /// A `mlipe:` vocabulary term. The namespace is a constant valid IRI, so the
 /// result is always well-formed.
 fn mlipe(local: &str) -> NamedNode {
     NamedNode::new_unchecked(format!("{MLIPE_NS}{local}"))
+}
+
+/// An ActivityStreams term (`as:name`).
+fn activitystreams(local: &str) -> NamedNode {
+    NamedNode::new_unchecked(format!("{AS_NS}{local}"))
 }
 
 /// Every node whose `mlipe:username` is exactly `username`. Model-API lookup:
@@ -269,15 +318,219 @@ fn literal_object(
         })
 }
 
-/// The stored node carrying `mlipe:username = username`, in its `<…>` display
-/// form, whether or not the user has a password hash (an account with no
-/// hash exists but cannot log in). Model-API literal match, like
-/// [`find_user_by_username`].
+/// The stored node of the *active* account named `username`, in its `<…>`
+/// display form, whether or not it has a password hash (an account with no
+/// hash exists but cannot log in). A reserved (deleted) name finds nothing.
+/// Model-API literal match, like [`find_user_by_username`].
 pub fn find_user_iri(store: &Store, username: &str) -> Option<String> {
+    user_by_username(store, username)
+        .filter(|u| !u.deleted)
+        .map(|u| format!("<{}>", u.iri))
+}
+
+/// What the system store knows about one user (issue #18).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserRecord {
+    /// The bare user IRI (no `<…>`).
+    pub iri: String,
+    /// The permanent username.
+    pub username: String,
+    /// `as:name`, if set.
+    pub display_name: Option<String>,
+    /// Whether this is the reserved record of a deleted account (typed
+    /// `mlipe:DeletedUser`): no password, no memberships, name kept so it is
+    /// never registered again.
+    pub deleted: bool,
+    /// `mlipe:formerIri`: identifiers the user had before a migration or a
+    /// base-URL change, oldest first.
+    pub former_iris: Vec<String>,
+}
+
+/// The record behind a stored user node, or `None` when the node carries no
+/// `mlipe:username` (then it is not a user).
+fn record_of(store: &Store, node: &NamedOrBlankNode) -> Option<UserRecord> {
+    let username = literal_object(store, node, &mlipe("username"))?;
+    let rdf_type = NamedNodeRef::new_unchecked(RDF_TYPE);
+    let deleted = store
+        .contains(QuadRef::new(
+            node.as_ref(),
+            rdf_type,
+            mlipe("DeletedUser").as_ref(),
+            GraphNameRef::DefaultGraph,
+        ))
+        .unwrap_or(false);
+    let display_name = literal_object(store, node, &activitystreams("name"))
+        .filter(|n| !n.trim().is_empty());
+    let mut former_iris: Vec<String> = store
+        .quads_for_pattern(
+            Some(node.as_ref()),
+            Some(mlipe("formerIri").as_ref()),
+            None,
+            None,
+        )
+        .filter_map(Result::ok)
+        .filter_map(|q| match q.object {
+            Term::NamedNode(n) => Some(n.into_string()),
+            _ => None,
+        })
+        .collect();
+    former_iris.sort();
+    Some(UserRecord {
+        iri: node.to_string().trim_matches(|c| c == '<' || c == '>').to_string(),
+        username,
+        display_name,
+        deleted,
+        former_iris,
+    })
+}
+
+/// The user whose IRI is `iri` (bare or `<…>`), active or deleted.
+pub fn user_by_iri(store: &Store, iri: &str) -> Option<UserRecord> {
+    let node = NamedNode::new(iri.trim_matches(|c| c == '<' || c == '>')).ok()?;
+    record_of(store, &NamedOrBlankNode::from(node))
+}
+
+/// The user named `username`, active or deleted (a reserved name is a
+/// deleted record). Model-API literal match.
+pub fn user_by_username(store: &Store, username: &str) -> Option<UserRecord> {
     user_nodes(store, username)
         .into_iter()
+        .find_map(|n| record_of(store, &n))
+}
+
+/// The user the page id `id` addresses under `base_url` (see
+/// [`user_iri_for_id`]), active or deleted.
+pub fn user_by_id(store: &Store, base_url: &str, id: &str) -> Option<UserRecord> {
+    let iri = user_iri_for_id(base_url, id)?;
+    record_of(store, &NamedOrBlankNode::from(iri))
+}
+
+/// Users (active or deleted) whose IRI is not under `<base_url>/_users/` —
+/// the sign of a store that was moved to another host without
+/// `migrate --rebase-user-iris`, or not yet migrated to schema version 3.
+/// Sorted. Reported at startup.
+pub fn users_not_under(store: &Store, base_url: &str) -> Vec<String> {
+    let prefix = format!("{}{USERS_PATH}", base_url.trim_end_matches('/'));
+    let mut iris: Vec<String> = store
+        .quads_for_pattern(None, Some(mlipe("username").as_ref()), None, None)
+        .filter_map(Result::ok)
+        .map(|q| q.subject.to_string().trim_matches(|c| c == '<' || c == '>').to_string())
+        .filter(|iri| !iri.starts_with(&prefix))
+        .collect();
+    iris.sort();
+    iris.dedup();
+    iris
+}
+
+// ───────────────────────────── who sees what of a user ─────────────────────────────
+
+/// Who is looking at a user: the facts the display rules need, computed once
+/// per request (`access::Principal::viewer`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Viewer<'a> {
+    /// The viewer's own user IRI, if logged in.
+    pub user_iri: Option<&'a str>,
+    /// Whether the viewer is an admin of the root team.
+    pub is_root_admin: bool,
+}
+
+impl<'a> Viewer<'a> {
+    /// An anonymous viewer.
+    pub const ANONYMOUS: Viewer<'static> = Viewer {
+        user_iri: None,
+        is_root_admin: false,
+    };
+
+    pub fn new(user_iri: Option<&'a str>, is_root_admin: bool) -> Self {
+        Self {
+            user_iri,
+            is_root_admin,
+        }
+    }
+}
+
+/// **The one rule for who sees a username** (issue #18). Usernames are
+/// personal data (on the deployed server they are email addresses), so a
+/// username is shown only to the user it names and to root-team admins;
+/// everyone else sees the display name, or a neutral label when there is
+/// none. Pages and lists call this and nothing else to decide it; change the
+/// rule here and document it in `docs/access.org`.
+pub fn may_see_username(viewer: &Viewer<'_>, user_iri: &str) -> bool {
+    viewer.is_root_admin
+        || viewer
+            .user_iri
+            .is_some_and(|me| me == user_iri.trim_matches(|c| c == '<' || c == '>'))
+}
+
+/// How a page shows one user to one viewer.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct UserView {
+    /// What to print: the display name; else the username, when the viewer
+    /// may see it; else `user <short id>`. `deleted user` for a reserved
+    /// record, `unknown user` for an IRI no record explains.
+    pub label: String,
+    /// The user's page (`/_users/<uuid>`), when there is one to link to.
+    pub href: Option<String>,
+    /// The username, only when [`may_see_username`] allows it.
+    pub username: Option<String>,
+    /// Whether the account was deleted.
+    pub deleted: bool,
+}
+
+/// The label of a user without a display name whose username the viewer may
+/// not see: `user ` + the first eight characters of the id.
+fn neutral_label(iri: &str) -> String {
+    let local = iri
+        .trim_matches(|c| c == '<' || c == '>')
+        .rsplit('/')
         .next()
-        .map(|u| u.to_string())
+        .unwrap_or("");
+    let short: String = local.chars().take(8).collect();
+    format!("user {short}")
+}
+
+/// The [`UserView`] of `record` (looked up by the caller; `None` when the
+/// IRI matched no user) for `viewer`. `iri` is the IRI that named the user,
+/// used for the neutral label when there is no record.
+pub fn view_of(record: Option<&UserRecord>, iri: &str, viewer: &Viewer<'_>) -> UserView {
+    let Some(u) = record else {
+        return UserView {
+            label: "unknown user".to_string(),
+            href: None,
+            username: None,
+            deleted: false,
+        };
+    };
+    let username = may_see_username(viewer, &u.iri).then(|| u.username.clone());
+    if u.deleted {
+        return UserView {
+            label: "deleted user".to_string(),
+            href: None,
+            username,
+            deleted: true,
+        };
+    }
+    let label = match (&u.display_name, &username) {
+        (Some(name), _) => name.clone(),
+        (None, Some(name)) => name.clone(),
+        (None, None) => neutral_label(iri),
+    };
+    let href = user_page_path(&u.iri).or_else(|| {
+        // An account whose IRI predates the UUID scheme is still reachable
+        // by name (the route answers with a redirect).
+        is_valid_username(&u.username).then(|| format!("{USERS_PATH}{}", u.username))
+    });
+    UserView {
+        label,
+        href,
+        username,
+        deleted: false,
+    }
+}
+
+/// Look up `iri` and build its view in one step.
+pub fn view_of_iri(store: &Store, iri: &str, viewer: &Viewer<'_>) -> UserView {
+    view_of(user_by_iri(store, iri).as_ref(), iri, viewer)
 }
 
 /// Find a user by username in the system store.
@@ -323,30 +576,75 @@ pub fn update_password_hash(store: &Store, user_iri: &str, new_hash: &str) -> Re
     tx.commit().map_err(|e| e.to_string())
 }
 
+/// Why [`create_user`] refused or failed; the HTTP layer maps the variants
+/// to 400, 409, 409 and 500.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateUserError {
+    /// The username does not pass [`is_valid_username`], the display name
+    /// does not pass [`is_valid_display_name`], or the team IRI is malformed.
+    Invalid(String),
+    /// An active account already has that username.
+    Exists(String),
+    /// The username belongs to a deleted account and is reserved for good.
+    Reserved(String),
+    /// The store failed (transaction, write).
+    Store(String),
+}
+
+impl std::fmt::Display for CreateUserError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(m) | Self::Exists(m) | Self::Reserved(m) | Self::Store(m) => {
+                f.write_str(m)
+            }
+        }
+    }
+}
+
+impl std::error::Error for CreateUserError {}
+
 /// Create a user: `<user> a mlipe:User ; mlipe:username ; mlipe:passwordHash`
-/// (an argon2 PHC string), enrolled as `mlipe:hasMember` of `member_of` when
-/// given (normally the root team). The one creation path shared by the admin
+/// (an argon2 PHC string), optionally `as:name` (the display name), enrolled
+/// as `mlipe:hasMember` of `member_of` when given (normally the root team).
+/// The user IRI is minted ([`mint_user_iri`]) under `base_url`, never
+/// derived from the username. The one creation path shared by the admin
 /// form, the users import and the maintenance binaries. Validates the
-/// username ([`is_valid_username`]), refuses a username already in use, and
-/// writes through the model API in one transaction, so neither the username
-/// nor the hash ever reaches SPARQL text and a user is never half-written.
-/// Returns the new user's IRI.
+/// username ([`is_valid_username`]), refuses a username in use
+/// ([`CreateUserError::Exists`]) or reserved by a deleted account
+/// ([`CreateUserError::Reserved`]), and writes through the model API in one
+/// transaction, so neither the username nor the hash ever reaches SPARQL
+/// text and a user is never half-written. Returns the new user's IRI.
 pub fn create_user(
     store: &Store,
+    base_url: &str,
     username: &str,
     password_hash: &str,
+    display_name: Option<&str>,
     member_of: Option<&str>,
-) -> Result<NamedNode, String> {
-    let user = user_iri_for(username)?;
+) -> Result<NamedNode, CreateUserError> {
+    use CreateUserError::{Exists, Invalid, Reserved, Store as StoreErr};
+    if !is_valid_username(username) {
+        return Err(Invalid(format!("Invalid username '{username}'")));
+    }
+    let display_name = display_name.map(str::trim).filter(|n| !n.is_empty());
+    if let Some(name) = display_name
+        && !is_valid_display_name(name)
+    {
+        return Err(Invalid(format!(
+            "Invalid display name: at most {MAX_DISPLAY_NAME_LEN} characters, no control characters"
+        )));
+    }
+    let user = mint_user_iri(base_url).map_err(Invalid)?;
     let team = member_of
         .map(|t| {
             NamedNode::new(t.trim_matches(|c| c == '<' || c == '>'))
-                .map_err(|e| format!("Invalid team IRI: {e}"))
+                .map_err(|e| Invalid(format!("Invalid team IRI: {e}")))
         })
         .transpose()?;
     let rdf_type = NamedNodeRef::new_unchecked(RDF_TYPE);
-    let (c_user, p_username, p_hash, p_member) = (
+    let (c_user, c_deleted, p_username, p_hash, p_member) = (
         mlipe("User"),
+        mlipe("DeletedUser"),
         mlipe("username"),
         mlipe("passwordHash"),
         mlipe("hasMember"),
@@ -354,37 +652,74 @@ pub fn create_user(
     let name = Literal::new_simple_literal(username);
     let hash = Literal::new_simple_literal(password_hash);
     let g = GraphNameRef::DefaultGraph;
-    let mut tx = store.start_transaction().map_err(|e| e.to_string())?;
+    let mut tx = store
+        .start_transaction()
+        .map_err(|e| StoreErr(e.to_string()))?;
     // The existence check runs inside the transaction, on the same snapshot
     // the writes land on.
-    let taken = tx
+    let holders: Vec<NamedOrBlankNode> = tx
         .quads_for_pattern(
             None,
             Some(p_username.as_ref()),
             Some(TermRef::from(name.as_ref())),
             None,
         )
-        .next()
-        .is_some();
-    if taken {
-        return Err(format!("User '{username}' already exists"));
+        .filter_map(Result::ok)
+        .map(|q| q.subject)
+        .collect();
+    if let Some(holder) = holders.first() {
+        let reserved = tx
+            .contains(QuadRef::new(holder.as_ref(), rdf_type, c_deleted.as_ref(), g))
+            .unwrap_or(false);
+        return Err(if reserved {
+            Reserved(format!(
+                "Username '{username}' belonged to a deleted account and cannot be used again"
+            ))
+        } else {
+            Exists(format!("User '{username}' already exists"))
+        });
     }
     tx.insert(QuadRef::new(&user, rdf_type, &c_user, g));
     tx.insert(QuadRef::new(&user, &p_username, &name, g));
     tx.insert(QuadRef::new(&user, &p_hash, &hash, g));
+    if let Some(name) = display_name {
+        let lit = Literal::new_simple_literal(name);
+        tx.insert(QuadRef::new(&user, &activitystreams("name"), &lit, g));
+    }
     if let Some(team) = &team {
         tx.insert(QuadRef::new(team, &p_member, &user, g));
     }
-    tx.commit().map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| StoreErr(e.to_string()))?;
     Ok(user)
 }
 
-/// Delete a user: every system-store quad with the user as subject (its
-/// profile) or as object (team memberships and admin roles), in one
-/// transaction. Model API only.
+/// `now` as an `xsd:dateTime` literal (UTC, whole seconds).
+fn now_literal() -> Literal {
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    Literal::new_typed_literal(now, NamedNode::new_unchecked(XSD_DATE_TIME))
+}
+
+/// Delete a user, keeping its username reserved (issue #18): every
+/// system-store quad with the user as subject (profile, password, display
+/// name) or as object (team memberships, admin roles) is removed, and a
+/// minimal record `<user> a mlipe:DeletedUser ; mlipe:username "…" ;
+/// mlipe:deletedAt "…"^^xsd:dateTime` is written in its place, under the
+/// same IRI (so notes that name the user resolve to "deleted user"); any
+/// `mlipe:formerIri` is kept. Nothing can log in as it, and
+/// [`create_user`] refuses the name for good. One transaction, model API
+/// only. Deleting an already deleted user changes nothing.
 pub fn delete_user(store: &Store, user_iri: &str) -> Result<(), String> {
     let iri = user_iri.trim_matches(|c| c == '<' || c == '>');
     let user = NamedNode::new(iri).map_err(|e| format!("Invalid user IRI: {e}"))?;
+    let node = NamedOrBlankNode::from(user.clone());
+    let Some(record) = record_of(store, &node) else {
+        return Err(format!("No user <{iri}>"));
+    };
+    if record.deleted {
+        return Ok(());
+    }
+    let rdf_type = NamedNodeRef::new_unchecked(RDF_TYPE);
+    let g = GraphNameRef::DefaultGraph;
     let mut tx = store.start_transaction().map_err(|e| e.to_string())?;
     let as_subject = tx.quads_for_pattern(Some(user.as_ref().into()), None, None, None);
     let as_object = tx.quads_for_pattern(None, None, Some(user.as_ref().into()), None);
@@ -394,6 +729,77 @@ pub fn delete_user(store: &Store, user_iri: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     for q in &quads {
         tx.remove(q);
+    }
+    let name = Literal::new_simple_literal(&record.username);
+    tx.insert(QuadRef::new(&user, rdf_type, &mlipe("DeletedUser"), g));
+    tx.insert(QuadRef::new(&user, &mlipe("username"), &name, g));
+    tx.insert(QuadRef::new(&user, &mlipe("deletedAt"), &now_literal(), g));
+    for former in &record.former_iris {
+        if let Ok(f) = NamedNode::new(former) {
+            tx.insert(QuadRef::new(&user, &mlipe("formerIri"), &f, g));
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
+/// Reserve `username` without an account behind it: a `mlipe:DeletedUser`
+/// record with a fresh IRI, as [`delete_user`] leaves. For the migration,
+/// which meets note authors whose account no longer exists. If any record
+/// (active or deleted) already holds the name, it is returned unchanged.
+/// Returns the record's IRI.
+pub fn reserve_username(store: &Store, base_url: &str, username: &str) -> Result<NamedNode, String> {
+    if let Some(existing) = user_by_username(store, username) {
+        return NamedNode::new(existing.iri).map_err(|e| e.to_string());
+    }
+    let user = mint_user_iri(base_url)?;
+    let rdf_type = NamedNodeRef::new_unchecked(RDF_TYPE);
+    let g = GraphNameRef::DefaultGraph;
+    let name = Literal::new_simple_literal(username);
+    let mut tx = store.start_transaction().map_err(|e| e.to_string())?;
+    tx.insert(QuadRef::new(&user, rdf_type, &mlipe("DeletedUser"), g));
+    tx.insert(QuadRef::new(&user, &mlipe("username"), &name, g));
+    tx.insert(QuadRef::new(&user, &mlipe("deletedAt"), &now_literal(), g));
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(user)
+}
+
+/// Set or clear a user's display name (`as:name`): `None` or an empty name
+/// removes it. Validates ([`is_valid_display_name`]); one transaction, model
+/// API only. Refused for a deleted user.
+pub fn set_display_name(store: &Store, user_iri: &str, name: Option<&str>) -> Result<(), String> {
+    let iri = user_iri.trim_matches(|c| c == '<' || c == '>');
+    let user = NamedNode::new(iri).map_err(|e| format!("Invalid user IRI: {e}"))?;
+    let Some(record) = record_of(store, &NamedOrBlankNode::from(user.clone())) else {
+        return Err(format!("No user <{iri}>"));
+    };
+    if record.deleted {
+        return Err("The account was deleted".to_string());
+    }
+    let name = name.map(str::trim).filter(|n| !n.is_empty());
+    if let Some(n) = name
+        && !is_valid_display_name(n)
+    {
+        return Err(format!(
+            "Invalid display name: at most {MAX_DISPLAY_NAME_LEN} characters, no control characters"
+        ));
+    }
+    let p_name = activitystreams("name");
+    let mut tx = store.start_transaction().map_err(|e| e.to_string())?;
+    let old: Vec<Quad> = tx
+        .quads_for_pattern(
+            Some(user.as_ref().into()),
+            Some(p_name.as_ref()),
+            None,
+            None,
+        )
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    for q in &old {
+        tx.remove(q);
+    }
+    if let Some(n) = name {
+        let lit = Literal::new_simple_literal(n);
+        tx.insert(QuadRef::new(&user, &p_name, &lit, GraphNameRef::DefaultGraph));
     }
     tx.commit().map_err(|e| e.to_string())
 }
@@ -663,34 +1069,53 @@ pub fn get_user_admin_teams(store: &Store, user_iri: &str) -> Vec<TeamInfo> {
     teams
 }
 
-/// User info for display purposes.
+/// User info for display purposes (active accounts only).
 #[derive(Clone)]
 pub struct UserInfo {
     pub username: String,
+    /// The user IRI in its `<…>` display form.
     pub iri: String,
+    /// `as:name`, if set.
+    pub display_name: Option<String>,
     pub teams: Vec<TeamInfo>,
 }
 
-/// List all users in the system store.
-pub fn list_all_users(store: &Store) -> Vec<UserInfo> {
-    let query = r#"
-        PREFIX mlipe: <https://mlipe.2mia.org/ontology#>
-        SELECT ?user ?username WHERE {
-            ?user a mlipe:User ;
-                  mlipe:username ?username .
+impl UserInfo {
+    /// The [`UserRecord`] view of this info (not deleted, no former IRIs).
+    pub fn record(&self) -> UserRecord {
+        UserRecord {
+            iri: self.iri.trim_matches(|c| c == '<' || c == '>').to_string(),
+            username: self.username.clone(),
+            display_name: self.display_name.clone(),
+            deleted: false,
+            former_iris: Vec::new(),
         }
-        ORDER BY ?username
-    "#;
+    }
 
+    /// How `viewer` sees this user.
+    pub fn view(&self, viewer: &Viewer<'_>) -> UserView {
+        view_of(Some(&self.record()), &self.iri, viewer)
+    }
+}
+
+/// `(?user, ?username, ?dn)` rows of a user listing query into `UserInfo`s.
+fn user_infos(store: &Store, query: &str, with_teams: bool) -> Vec<UserInfo> {
     let mut users = Vec::new();
     if let Ok(QueryResults::Solutions(solutions)) = sparql_query(store, query) {
         for solution in solutions.flatten() {
             if let (Some(user), Some(username)) = (solution.get("user"), solution.get("username")) {
                 let iri = user.to_string();
-                let username = literal_value(username);
-                let teams = get_user_member_teams(store, &iri);
+                let teams = if with_teams {
+                    get_user_member_teams(store, &iri)
+                } else {
+                    Vec::new()
+                };
                 users.push(UserInfo {
-                    username,
+                    username: literal_value(username),
+                    display_name: solution
+                        .get("dn")
+                        .map(literal_value)
+                        .filter(|n| !n.trim().is_empty()),
                     iri,
                     teams,
                 });
@@ -698,6 +1123,43 @@ pub fn list_all_users(store: &Store) -> Vec<UserInfo> {
         }
     }
     users
+}
+
+/// List all active users in the system store (deleted accounts' reserved
+/// records are not users).
+pub fn list_all_users(store: &Store) -> Vec<UserInfo> {
+    let query = r#"
+        PREFIX mlipe: <https://mlipe.2mia.org/ontology#>
+        PREFIX as: <https://www.w3.org/ns/activitystreams#>
+        SELECT ?user ?username ?dn WHERE {
+            ?user a mlipe:User ;
+                  mlipe:username ?username .
+            OPTIONAL { ?user as:name ?dn }
+        }
+        ORDER BY ?username
+    "#;
+    user_infos(store, query, true)
+}
+
+/// Reserved usernames: those of deleted accounts. Sorted.
+pub fn reserved_usernames(store: &Store) -> Vec<String> {
+    let query = r#"
+        PREFIX mlipe: <https://mlipe.2mia.org/ontology#>
+        SELECT ?username WHERE {
+            ?user a mlipe:DeletedUser ;
+                  mlipe:username ?username .
+        }
+        ORDER BY ?username
+    "#;
+    let mut names = Vec::new();
+    if let Ok(QueryResults::Solutions(solutions)) = sparql_query(store, query) {
+        for solution in solutions.flatten() {
+            if let Some(n) = solution.get("username") {
+                names.push(literal_value(n));
+            }
+        }
+    }
+    names
 }
 
 /// Get teams where the user is a member.
@@ -726,17 +1188,6 @@ pub fn get_user_member_teams(store: &Store, user_iri: &str) -> Vec<TeamInfo> {
         }
     }
     teams
-}
-
-/// Get user info by username.
-pub fn get_user_info(store: &Store, username: &str) -> Option<UserInfo> {
-    let (iri, _) = find_user_by_username(store, username)?;
-    let teams = get_user_member_teams(store, &iri);
-    Some(UserInfo {
-        username: username.to_string(),
-        iri,
-        teams,
-    })
 }
 
 /// Get datasets owned by a team.
@@ -946,7 +1397,8 @@ pub fn get_team_members_recursive(store: &Store, team_iri: &str) -> Vec<UserInfo
     let query = format!(
         r#"
         PREFIX mlipe: <https://mlipe.2mia.org/ontology#>
-        SELECT DISTINCT ?user ?username WHERE {{
+        PREFIX as: <https://www.w3.org/ns/activitystreams#>
+        SELECT DISTINCT ?user ?username ?dn WHERE {{
             {{
                 <{iri}> mlipe:hasMember ?user .
             }} UNION {{
@@ -954,24 +1406,12 @@ pub fn get_team_members_recursive(store: &Store, team_iri: &str) -> Vec<UserInfo
                 ?subteam mlipe:hasMember ?user .
             }}
             ?user mlipe:username ?username .
+            OPTIONAL {{ ?user as:name ?dn }}
         }}
         ORDER BY ?username
         "#,
     );
-
-    let mut users = Vec::new();
-    if let Ok(QueryResults::Solutions(solutions)) = sparql_query(store, &query) {
-        for solution in solutions.flatten() {
-            if let (Some(user), Some(username)) = (solution.get("user"), solution.get("username")) {
-                users.push(UserInfo {
-                    username: literal_value(username),
-                    iri: user.to_string(),
-                    teams: Vec::new(),
-                });
-            }
-        }
-    }
-    users
+    user_infos(store, &query, false)
 }
 
 pub fn get_team_members(store: &Store, team_iri: &str) -> Vec<UserInfo> {
@@ -979,27 +1419,16 @@ pub fn get_team_members(store: &Store, team_iri: &str) -> Vec<UserInfo> {
     let query = format!(
         r#"
         PREFIX mlipe: <https://mlipe.2mia.org/ontology#>
-        SELECT ?user ?username WHERE {{
+        PREFIX as: <https://www.w3.org/ns/activitystreams#>
+        SELECT ?user ?username ?dn WHERE {{
             <{iri}> mlipe:hasMember ?user .
             ?user mlipe:username ?username .
+            OPTIONAL {{ ?user as:name ?dn }}
         }}
         ORDER BY ?username
         "#,
     );
-
-    let mut users = Vec::new();
-    if let Ok(QueryResults::Solutions(solutions)) = sparql_query(store, &query) {
-        for solution in solutions.flatten() {
-            if let (Some(user), Some(username)) = (solution.get("user"), solution.get("username")) {
-                users.push(UserInfo {
-                    username: literal_value(username),
-                    iri: user.to_string(),
-                    teams: Vec::new(),
-                });
-            }
-        }
-    }
-    users
+    user_infos(store, &query, false)
 }
 
 /// Resolve a team path (e.g., `["materials", "atomistic"]`) to a team IRI in
@@ -1245,23 +1674,59 @@ mod tests {
         let max = "a".repeat(MAX_USERNAME_LEN);
         assert!(is_valid_username(&max));
         assert!(!is_valid_username(&format!("{max}a")));
-        assert!(user_iri_for("a/b").is_err());
+        // A UUID-shaped name would be taken for a user id by `/_users/{id}`.
+        assert!(!is_valid_username("123e4567-e89b-12d3-a456-426614174000"));
+    }
+
+    const BASE: &str = "https://kg.example.org";
+
+    /// User IRIs are minted under `<base_url>/_users/` with a random UUID and
+    /// contain nothing of the username; the page path is derived from the
+    /// IRI alone.
+    #[test]
+    fn user_iris_are_opaque_and_under_the_base_url() {
+        let a = mint_user_iri(BASE).unwrap();
+        let b = mint_user_iri("https://kg.example.org/").unwrap();
+        assert_ne!(a, b);
+        for iri in [&a, &b] {
+            let id = iri
+                .as_str()
+                .strip_prefix("https://kg.example.org/_users/")
+                .expect("under the base URL");
+            assert!(is_uuid(id), "{id}");
+            assert_eq!(id, id.to_lowercase());
+            assert_eq!(user_page_path(iri.as_str()).unwrap(), format!("/_users/{id}"));
+            assert_eq!(user_id_of(iri.as_str()).unwrap(), id);
+            assert_eq!(
+                user_iri_for_id(BASE, id).unwrap().as_str(),
+                iri.as_str()
+            );
+        }
+        assert!(user_page_path("https://mlipe.2mia.org/users/alice").is_none());
+        assert!(user_page_path("https://kg.example.org/_users/alice").is_none());
+        assert!(user_iri_for_id(BASE, "alice").is_none());
+        assert!(user_iri_for_id(BASE, "../x").is_none());
+
+        let store = Store::new().unwrap();
+        let u = create_user(&store, BASE, "first.last@example.org", "h", None, None).unwrap();
+        assert!(!u.as_str().contains("first"), "{u}");
+        assert!(users_not_under(&store, BASE).is_empty());
         assert_eq!(
-            user_iri_for("first.last@example.org").unwrap().as_str(),
-            "https://mlipe.2mia.org/users/first.last@example.org"
+            users_not_under(&store, "https://other.example.org"),
+            vec![u.as_str().to_string()]
         );
     }
 
     #[test]
     fn lookup_treats_the_username_as_data() {
         let store = Store::new().unwrap();
-        create_user(&store, "alice", &hash_password("pw-a"), None).unwrap();
+        let alice = create_user(&store, BASE, "alice", &hash_password("pw-a"), None, None).unwrap();
         // A legacy account whose name would break a quoted SPARQL literal.
         let weird = "o'hara \"quoted\" \\ back } . ?x ?y ?z";
         insert_legacy_user(&store, "https://mlipe.2mia.org/users/legacy", weird, "pw-w");
 
         let (iri, hash) = find_user_by_username(&store, "alice").unwrap();
-        assert_eq!(iri, "<https://mlipe.2mia.org/users/alice>");
+        assert_eq!(iri, format!("<{}>", alice.as_str()));
         assert!(verify_password("pw-a", &hash));
 
         // Query-shaped input finds nothing (and does not error).
@@ -1300,10 +1765,12 @@ mod tests {
     #[test]
     fn basic_auth_with_unusual_usernames() {
         let store = Store::new().unwrap();
-        create_user(
+        let fl = create_user(
             &store,
+            BASE,
             "first.last@example.org",
             &hash_password("s3cret"),
+            None,
             None,
         )
         .unwrap();
@@ -1316,7 +1783,7 @@ mod tests {
 
         assert_eq!(
             authenticate_basic(&store, Some(&basic("first.last@example.org", "s3cret"))).as_deref(),
-            Some("<https://mlipe.2mia.org/users/first.last@example.org>")
+            Some(format!("<{}>", fl.as_str()).as_str())
         );
         assert_eq!(
             authenticate_basic(&store, Some(&basic("we\"ird", "pw"))).as_deref(),
@@ -1341,20 +1808,45 @@ mod tests {
 
         for bad in ["", "a b", "a\"b", "a/b", ".x"] {
             assert!(
-                create_user(&store, bad, &hash, Some(&root)).is_err(),
+                matches!(
+                    create_user(&store, BASE, bad, &hash, None, Some(&root)),
+                    Err(CreateUserError::Invalid(_))
+                ),
                 "{bad:?}"
             );
         }
         assert!(find_user_by_username(&store, "a b").is_none());
+        assert!(matches!(
+            create_user(&store, BASE, "ok", &hash, Some("a\u{7}b"), None),
+            Err(CreateUserError::Invalid(_))
+        ));
+        assert!(user_by_username(&store, "ok").is_none(), "nothing half-written");
 
-        let user = create_user(&store, "first.last@example.org", &hash, Some(&root)).unwrap();
-        assert_eq!(
-            user.as_str(),
-            "https://mlipe.2mia.org/users/first.last@example.org"
-        );
+        let user = create_user(
+            &store,
+            BASE,
+            "first.last@example.org",
+            &hash,
+            Some("  First Last "),
+            Some(&root),
+        )
+        .unwrap();
+        assert!(user.as_str().starts_with("https://kg.example.org/_users/"));
         assert!(
-            create_user(&store, "first.last@example.org", &hash, None).is_err(),
+            matches!(
+                create_user(&store, BASE, "first.last@example.org", &hash, None, None),
+                Err(CreateUserError::Exists(_))
+            ),
             "duplicate"
+        );
+        let rec = user_by_username(&store, "first.last@example.org").unwrap();
+        assert_eq!(rec.display_name.as_deref(), Some("First Last"), "trimmed");
+        assert!(!rec.deleted);
+        assert_eq!(rec.iri, user.as_str());
+        assert_eq!(user_by_iri(&store, user.as_str()), Some(rec.clone()));
+        assert_eq!(
+            user_by_id(&store, BASE, &user_id_of(user.as_str()).unwrap()),
+            Some(rec)
         );
         let has_member = mlipe("hasMember");
         let root_node = NamedNode::new(ROOT_TEAM_IRI).unwrap();
@@ -1379,7 +1871,8 @@ mod tests {
     fn update_and_delete_user() {
         let store = Store::new().unwrap();
         let root = format!("<{ROOT_TEAM_IRI}>");
-        let user = create_user(&store, "alice", &hash_password("one"), Some(&root)).unwrap();
+        let user = create_user(&store, BASE, "alice", &hash_password("one"), Some("Alice"), Some(&root))
+            .unwrap();
         // Also an admin role pointing at the user.
         let has_admin = mlipe("hasAdmin");
         let root_node = NamedNode::new(ROOT_TEAM_IRI).unwrap();
@@ -1410,19 +1903,158 @@ mod tests {
         );
 
         delete_user(&store, &format!("<{}>", user.as_str())).unwrap();
+        // Nothing logs in as the account, nothing points at it any more …
         assert!(find_user_by_username(&store, "alice").is_none());
-        assert_eq!(
-            store
-                .quads_for_pattern(Some(user.as_ref().into()), None, None, None)
-                .count(),
-            0
-        );
+        assert!(find_user_iri(&store, "alice").is_none());
         assert_eq!(
             store
                 .quads_for_pattern(None, None, Some(user.as_ref().into()), None)
                 .count(),
             0
         );
+        assert!(list_all_users(&store).is_empty());
+        // … but the name stays reserved under the same IRI: a minimal record
+        // (type, username, deletion time), no password, no display name.
+        let rec = user_by_username(&store, "alice").expect("reserved record");
+        assert!(rec.deleted);
+        assert_eq!(rec.iri, user.as_str());
+        assert_eq!(rec.display_name, None);
+        assert_eq!(
+            store
+                .quads_for_pattern(Some(user.as_ref().into()), None, None, None)
+                .count(),
+            3
+        );
+        assert!(
+            literal_object(&store, &user.clone().into(), &mlipe("deletedAt")).is_some()
+        );
+        assert_eq!(reserved_usernames(&store), vec!["alice".to_string()]);
+        assert!(matches!(
+            create_user(&store, BASE, "alice", &hash_password("x"), None, None),
+            Err(CreateUserError::Reserved(_))
+        ));
+        assert!(set_display_name(&store, user.as_str(), Some("A")).is_err());
+        // Deleting twice changes nothing.
+        delete_user(&store, user.as_str()).unwrap();
+        assert_eq!(user_by_username(&store, "alice"), Some(rec));
+        assert!(delete_user(&store, "https://kg.example.org/_users/nope").is_err());
+    }
+
+    /// The migration reserves the names of authors whose account is gone; a
+    /// name already held (active or reserved) is returned, not duplicated.
+    #[test]
+    fn reserve_username_is_idempotent() {
+        let store = Store::new().unwrap();
+        let ghost = reserve_username(&store, BASE, "ghost").unwrap();
+        assert_eq!(reserve_username(&store, BASE, "ghost").unwrap(), ghost);
+        let rec = user_by_iri(&store, ghost.as_str()).unwrap();
+        assert!(rec.deleted);
+        assert_eq!(rec.username, "ghost");
+        let alice = create_user(&store, BASE, "alice", "h", None, None).unwrap();
+        assert_eq!(reserve_username(&store, BASE, "alice").unwrap(), alice);
+        assert!(!user_by_username(&store, "alice").unwrap().deleted);
+        assert!(matches!(
+            create_user(&store, BASE, "ghost", "h", None, None),
+            Err(CreateUserError::Reserved(_))
+        ));
+    }
+
+    /// The display name is set, replaced and cleared through one function,
+    /// which validates it; the user keeps exactly one `as:name`.
+    #[test]
+    fn display_name_is_set_and_cleared() {
+        let store = Store::new().unwrap();
+        let u = create_user(&store, BASE, "alice", "h", None, None).unwrap();
+        assert_eq!(user_by_iri(&store, u.as_str()).unwrap().display_name, None);
+        set_display_name(&store, u.as_str(), Some(" Alice Liddell ")).unwrap();
+        assert_eq!(
+            user_by_iri(&store, u.as_str()).unwrap().display_name.as_deref(),
+            Some("Alice Liddell")
+        );
+        set_display_name(&store, &format!("<{}>", u.as_str()), Some("Ada")).unwrap();
+        let p_name = activitystreams("name");
+        assert_eq!(
+            store
+                .quads_for_pattern(Some(u.as_ref().into()), Some(p_name.as_ref()), None, None)
+                .count(),
+            1
+        );
+        for bad in ["a\nb", "\u{1b}x", &"x".repeat(MAX_DISPLAY_NAME_LEN + 1)] {
+            assert!(set_display_name(&store, u.as_str(), Some(bad)).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            user_by_iri(&store, u.as_str()).unwrap().display_name.as_deref(),
+            Some("Ada")
+        );
+        set_display_name(&store, u.as_str(), Some("  ")).unwrap();
+        assert_eq!(user_by_iri(&store, u.as_str()).unwrap().display_name, None);
+        set_display_name(&store, u.as_str(), Some("Ada")).unwrap();
+        set_display_name(&store, u.as_str(), None).unwrap();
+        assert_eq!(user_by_iri(&store, u.as_str()).unwrap().display_name, None);
+        assert!(set_display_name(&store, "https://kg.example.org/_users/nope", Some("x")).is_err());
+    }
+
+    /// The username visibility rule and the labels it produces: the username
+    /// is shown to the user and to root admins; others see the display name
+    /// or a neutral label; a deleted account is "deleted user" and an
+    /// unexplained IRI "unknown user".
+    #[test]
+    fn user_views_follow_the_username_rule() {
+        let store = Store::new().unwrap();
+        let alice = create_user(&store, BASE, "alice@example.org", "h", None, None).unwrap();
+        let bob = create_user(&store, BASE, "bob@example.org", "h", Some("Bob"), None).unwrap();
+        let (alice, bob) = (alice.as_str(), bob.as_str());
+        let anon = Viewer::ANONYMOUS;
+        let as_alice = Viewer::new(Some(alice), false);
+        let as_bob = Viewer::new(Some(bob), false);
+        let admin = Viewer::new(Some("https://kg.example.org/_users/x"), true);
+
+        assert!(may_see_username(&as_alice, alice));
+        assert!(may_see_username(&as_alice, &format!("<{alice}>")));
+        assert!(!may_see_username(&as_bob, alice));
+        assert!(!may_see_username(&anon, alice));
+        assert!(may_see_username(&admin, alice));
+
+        let short = &user_id_of(alice).unwrap()[..8];
+        let v = view_of_iri(&store, alice, &anon);
+        assert_eq!(v.label, format!("user {short}"));
+        assert_eq!(v.username, None);
+        assert_eq!(v.href.as_deref(), user_page_path(alice).as_deref());
+        assert!(!v.deleted);
+        assert_eq!(view_of_iri(&store, alice, &as_bob).label, format!("user {short}"));
+        let v = view_of_iri(&store, alice, &as_alice);
+        assert_eq!(v.label, "alice@example.org");
+        assert_eq!(v.username.as_deref(), Some("alice@example.org"));
+        let v = view_of_iri(&store, alice, &admin);
+        assert_eq!(v.label, "alice@example.org");
+        assert_eq!(v.username.as_deref(), Some("alice@example.org"));
+
+        // A display name is shown to everyone; the username still only to
+        // those allowed.
+        let v = view_of_iri(&store, bob, &anon);
+        assert_eq!((v.label.as_str(), v.username), ("Bob", None));
+        let v = view_of_iri(&store, bob, &admin);
+        assert_eq!(
+            (v.label.as_str(), v.username.as_deref()),
+            ("Bob", Some("bob@example.org"))
+        );
+
+        delete_user(&store, bob).unwrap();
+        let v = view_of_iri(&store, bob, &anon);
+        assert_eq!((v.label.as_str(), v.href, v.deleted), ("deleted user", None, true));
+        assert_eq!(view_of_iri(&store, bob, &admin).username.as_deref(), Some("bob@example.org"));
+
+        let v = view_of_iri(&store, "https://kg.example.org/_users/00000000-0000-4000-8000-000000000000", &admin);
+        assert_eq!((v.label.as_str(), v.href), ("unknown user", None));
+
+        // A legacy IRI (pre-v3 fixture) is linked by name.
+        insert_legacy_user(&store, "https://mlipe.2mia.org/users/legacy", "legacy", "pw");
+        let v = view_of_iri(&store, "https://mlipe.2mia.org/users/legacy", &anon);
+        assert_eq!(v.label, "user legacy");
+        assert_eq!(v.href.as_deref(), Some("/_users/legacy"));
+        let infos = list_all_users(&store);
+        assert_eq!(infos.len(), 2);
+        assert_eq!(infos[0].view(&as_alice).label, "alice@example.org");
     }
 
     #[test]

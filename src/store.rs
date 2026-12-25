@@ -112,6 +112,28 @@ pub const DOC_INDEX_FILE: &str = "index.xhtml";
 pub const MLIPE_NS: &str = "https://mlipe.2mia.org/ontology#";
 /// IRI prefix of dataset resources in the system store (`…/datasets/<name>`).
 pub const DATASET_IRI_PREFIX: &str = "https://mlipe.2mia.org/datasets/";
+/// The ActivityStreams namespace; concon uses `as:name` for a user's display
+/// name (issue #18).
+pub const AS_NS: &str = "https://www.w3.org/ns/activitystreams#";
+/// The named graph, in every dataset, that holds the discussion notes
+/// (`oa:Annotation`s). Shared by the note routes and the migrations.
+pub const ANNOTATIONS_GRAPH: &str = "https://w3id.org/mlips/graph/annotations";
+/// `dcterms:creator`: the author of a note, as its user IRI (issue #18;
+/// before schema version 3 it was the username as a literal).
+pub const DCTERMS_CREATOR: &str = "http://purl.org/dc/terms/creator";
+
+/// Whether `s` has the shape of a UUID (`8-4-4-4-12` hex digits), as minted
+/// by `uuid::Uuid::new_v4().to_string()` for notes and users. The only
+/// client-supplied value that may name a note or a user page is one that
+/// passes this check.
+pub fn is_uuid(s: &str) -> bool {
+    let groups: Vec<&str> = s.split('-').collect();
+    groups.len() == 5
+        && groups
+            .iter()
+            .zip([8usize, 4, 4, 4, 12])
+            .all(|(g, len)| g.len() == len && g.chars().all(|c| c.is_ascii_hexdigit()))
+}
 
 /// Upper bound on the length of one dataset/team name segment.
 pub const MAX_NAME_SEGMENT_LEN: usize = 128;
